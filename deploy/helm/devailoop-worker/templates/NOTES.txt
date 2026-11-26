@@ -1,0 +1,18 @@
+The worker {{ include "devailoop-worker.fullname" . }} is starting. It enrols with the server, fetches its code and shows on Workers.
+
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+  kubectl -n {{ .Release.Namespace }} logs -f statefulset/{{ include "devailoop-worker.fullname" . }}
+
+The log ends with "worker: watching the queue" when it is ready. The enrolment token is used up by the first start; the credential it gets is kept in the /data volume.
+
+{{- if .Values.seccompInstaller.enabled }}
+
+The seccomp profile is copied to {{ .Values.seccompInstaller.hostPath }}/devailoop/agent.json on each node by the DaemonSet {{ include "devailoop-worker.fullname" . }}-seccomp. A worker pod on a node it has not reached yet stays in CreateContainerError until the file is there.
+{{- else if eq .Values.seccomp.type "Localhost" }}
+
+seccomp.type is Localhost: the profile {{ .Values.seccomp.localhostProfile }} must be on every node that may run the worker (under the kubelet's seccomp folder), or the pod stays in CreateContainerError ("cannot load seccomp profile"). Set seccompInstaller.enabled=true to have the chart put it there.
+{{- end }}
+{{- if .Values.userNamespaces.enabled }}
+
+The pod is user-namespaced (hostUsers: false) so that the sandbox can mount /proc. If it does not start, or the log says "The sandbox is unavailable", see docs/kubernetes-worker.md, "The sandbox".
+{{- end }}

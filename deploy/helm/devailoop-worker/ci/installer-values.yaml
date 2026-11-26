@@ -1,0 +1,10 @@
+serverUrl: https://devailoop.example.com
+image:
+  repository: registry.example.com/devailoop-worker
+  tag: "1"
+secrets:
+  enrolmentToken: dale_example
+  anthropicApiKey: sk-ant-example
+seccompInstaller:
+  enabled: true
+  hostPath: /var/lib/rancher/k3s/agent/seccomp

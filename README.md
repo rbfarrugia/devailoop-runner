@@ -12,6 +12,8 @@ The image is built from exactly this source (`apps/runner/Dockerfile`) and publi
 | `apps/runner/Dockerfile`, `apps/runner/bundle.mjs` | The image build |
 | `packages/runner-shared` | The few definitions the runner shares with DevAILoop |
 | `docker/worker-entrypoint.mjs` | The worker container's entrypoint, which fetches the worker's code from your server |
+| `docker/worker.Dockerfile` | The worker image, as one file: `docker build -f docker/worker.Dockerfile` (see `docs/kubernetes-worker.md` in DevAILoop's docs) |
+| `deploy/helm/devailoop-worker` | The Helm chart that runs a worker on Kubernetes, with the image you build and push to your own registry |
 | `docker/check-image-source.sh` | The check that the image holds no other DevAILoop code |
 
 ```sh

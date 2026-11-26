@@ -3,13 +3,13 @@ import { fileURLToPath } from 'node:url';
 import {
   CHAT_WITHOUT_WORKING_COPY_DIR,
   RELEVANCE_CHECKS_DIR,
-  CLAUDE_CONFIGS_DIR,
   PROJECTS_DIR,
   WORKING_COPIES_DIR,
   agentHomeOf,
   claudeConfigOf,
   projectDirOf,
 } from '@devailoop/runner-shared';
+import { type EngineProfile, profileOf } from './engines';
 import { OLLAMA_PS_MARKER } from './protocol';
 
 /** Every container the runner starts carries this label, so leftovers can be found and removed. */
@@ -43,27 +43,13 @@ export const SANDBOX_TMPDIR = '/var/lib/devailoop-sandbox';
 /**
  * The environment a session may be given. Anything else the worker sends is dropped, so the
  * database address or any other secret of the worker's never reaches a container, whatever it sends.
- * HOME and CLAUDE_CONFIG_DIR are not among them: the runner sets them to the Project's own.
+ * What is allowed is the engine profile's.
  */
-const ALLOWED_ENV = new Set([
-  'LANG',
-  'ANTHROPIC_API_KEY',
-  'CLAUDE_CODE_OAUTH_TOKEN',
-  // Where a session on a Local LLM sends its requests, and the model it asks for.
-  'ANTHROPIC_BASE_URL',
-  'ANTHROPIC_AUTH_TOKEN',
-  'ANTHROPIC_DEFAULT_OPUS_MODEL',
-  'ANTHROPIC_DEFAULT_SONNET_MODEL',
-  'ANTHROPIC_DEFAULT_HAIKU_MODEL',
-]);
-/** Claude Code's and the SDK's own switches, which they set for themselves. */
-const ALLOWED_ENV_PREFIXES = ['CLAUDE_CODE_', 'CLAUDE_AGENT_SDK_'];
-
-export function allowedEnv(env: Record<string, string>): Record<string, string> {
+export function allowedEnv(env: Record<string, string>, profile: EngineProfile = profileOf()): Record<string, string> {
   const kept: Record<string, string> = {};
   for (const [name, value] of Object.entries(env)) {
     if (typeof value !== 'string') continue;
-    if (ALLOWED_ENV.has(name) || ALLOWED_ENV_PREFIXES.some((prefix) => name.startsWith(prefix))) kept[name] = value;
+    if (profile.envNames.has(name) || profile.envPrefixes.some((prefix) => name.startsWith(prefix))) kept[name] = value;
   }
   return kept;
 }
@@ -259,24 +245,33 @@ function fixedOptions(
  * mounts). Its sandbox lets the session write only in the home and its own working copy. No other Project's transcripts,
  * home or working copy, no mirror, nothing else. Each is at the same path as in the worker: session resume depends on
  * stable paths. HOME and CLAUDE_CONFIG_DIR are set to the Project's own here, so the worker
- * cannot choose others.
+ * cannot choose others. With `readOnly` (a code review) the working directory is mounted read-only
+ * over the Project's mount, as a second layer under the sandbox's own `denyWrite`; the home stays writable.
  */
-function sessionDataOptions(dataVolume: string, project: string, cwd: string): string[] {
-  const part = (path: string) => [
+function sessionDataOptions(
+  dataVolume: string,
+  project: string,
+  cwd: string,
+  profile: EngineProfile = profileOf(),
+  readOnly = false,
+): string[] {
+  const part = (path: string, ro = false) => [
     '--mount',
-    `type=volume,source=${dataVolume},target=${DATA_DIR}/${path},volume-subpath=${path}`,
+    `type=volume,source=${dataVolume},target=${DATA_DIR}/${path},volume-subpath=${path},volume-nocopy${ro ? ',readonly' : ''}`,
   ];
+  const inProjectDir = cwd.startsWith(`${projectDirOf(DATA_DIR, project)}/`);
   return [
     '--mount',
     `type=tmpfs,target=${DATA_DIR},tmpfs-size=1m,tmpfs-mode=0555`,
-    ...part(`${CLAUDE_CONFIGS_DIR}/${project}`),
+    ...part(`${profile.configDir}/${project}`),
     ...part(`${PROJECTS_DIR}/${project}`),
     // A working copy is inside the Project's directory; only the empty directory of a chat without one is a mount of its own.
-    ...(cwd.startsWith(`${projectDirOf(DATA_DIR, project)}/`) ? [] : part(cwd.slice(DATA_DIR.length + 1))),
+    // Read-only, a working copy is a mount of its own too, over the Project's.
+    ...(inProjectDir && !readOnly ? [] : part(cwd.slice(DATA_DIR.length + 1), readOnly)),
     '--env',
     `HOME=${agentHomeOf(DATA_DIR, project)}`,
     '--env',
-    `CLAUDE_CONFIG_DIR=${claudeConfigOf(DATA_DIR, project)}`,
+    `${profile.configEnvVar}=${posix.join(DATA_DIR, profile.configDir, project)}`,
   ];
 }
 
@@ -291,7 +286,7 @@ export function dockerVersionProblem(version: string): string | null {
 }
 
 /**
- * The `docker run` for one session: Claude Code in the Agent's image, talking over stdio. The
+ * The `docker run` for one session: The engine's program in the Agent's image, talking over stdio. The
  * environment is passed by name only, so its values come from the docker command's own
  * environment and never show on a command line.
  */
@@ -305,6 +300,10 @@ export function sessionRunArgs(input: {
   cwd: string;
   env: Record<string, string>;
   args: string[];
+  /** The engine's profile, resolved by the caller; Claude Code when absent. */
+  profile?: EngineProfile;
+  /** The working directory is mounted read-only (a code review). */
+  readOnly?: boolean;
 }): string[] {
   return [
     'run',
@@ -312,12 +311,12 @@ export function sessionRunArgs(input: {
     '--name',
     input.name,
     ...fixedOptions(input.dataVolume, input.instance, input.limits),
-    ...sessionDataOptions(input.dataVolume, input.project, input.cwd),
+    ...sessionDataOptions(input.dataVolume, input.project, input.cwd, input.profile, input.readOnly),
     '--workdir',
     input.cwd,
     ...Object.keys(input.env).flatMap((name) => ['--env', name]),
     input.image,
-    'claude',
+    (input.profile ?? profileOf()).program,
     ...input.args,
   ];
 }
@@ -334,13 +333,25 @@ export function commandSandboxSettings(input: {
   cwd: string;
   allowedDomains: string[];
   denyRead: string[];
+  /** Only for the new engine's commands: paths that may not be changed inside what is writable. */
+  denyWrite?: string[];
+  /** Only for the new engine's commands: nothing may be changed. */
+  readOnly?: boolean;
 }): string {
+  // A working directory denied whole (a code review's) is not offered as writable, as without the runner:
+  // offered and then denied, `srt` makes its placeholders for absent files (`.bashrc`) inside the read-only
+  // bind of it, which bubblewrap cannot create, so no command starts.
+  const cwdDenied = (input.denyWrite ?? []).includes(input.cwd);
   return JSON.stringify({
     network: { allowedDomains: input.allowedDomains, deniedDomains: [] },
     filesystem: {
       denyRead: [claudeConfigOf(DATA_DIR, input.project), ...input.denyRead],
-      allowWrite: [agentHomeOf(DATA_DIR, input.project), input.cwd],
-      denyWrite: [],
+      allowWrite: input.readOnly ? [] : [agentHomeOf(DATA_DIR, input.project), ...(cwdDenied ? [] : [input.cwd])],
+      denyWrite: input.denyWrite ?? [],
+      // Only for the new engine's commands (`readOnly` is set): the worker hides the whole data directory, and
+      // `srt` puts an empty directory over it, so what the session may read is given back, read-only ones too.
+      // The worker's own `allowRead` is never used.
+      ...(input.readOnly === undefined ? {} : { allowRead: [agentHomeOf(DATA_DIR, input.project), input.cwd] }),
     },
   });
 }
@@ -350,6 +361,8 @@ export function commandListsProblem(input: {
   script: unknown;
   allowedDomains: unknown;
   denyRead: unknown;
+  denyWrite?: unknown;
+  readOnly?: unknown;
   timeoutMs: unknown;
 }): string | null {
   if (typeof input.script !== 'string' || input.script.length === 0 || input.script.length > 100_000)
@@ -363,6 +376,13 @@ export function commandListsProblem(input: {
     return 'the timeout must be between one second and four hours';
   }
   const { allowedDomains, denyRead } = input;
+  if ('readOnly' in input && typeof input.readOnly !== 'boolean') return 'readOnly must be true or false';
+  const absolute = (list: unknown) =>
+    Array.isArray(list) &&
+    list.every(
+      (p) => typeof p === 'string' && p.startsWith('/') && p.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(p),
+    );
+  if ('denyWrite' in input && !absolute(input.denyWrite)) return 'the denied writes must be a list of absolute paths';
   if (
     !Array.isArray(allowedDomains) ||
     allowedDomains.some(
@@ -398,6 +418,8 @@ export function commandRunArgs(input: {
   script: string;
   allowedDomains: string[];
   denyRead: string[];
+  denyWrite?: string[];
+  readOnly?: boolean;
 }): string[] {
   const settings = commandSandboxSettings(input);
   return [
@@ -405,7 +427,7 @@ export function commandRunArgs(input: {
     '--name',
     input.name,
     ...fixedOptions(input.dataVolume, input.instance, input.limits),
-    ...sessionDataOptions(input.dataVolume, input.project, input.cwd),
+    ...sessionDataOptions(input.dataVolume, input.project, input.cwd, undefined, input.readOnly),
     '--workdir',
     input.cwd,
     '--entrypoint',

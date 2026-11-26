@@ -68,7 +68,7 @@ export class ContainerProcess extends EventEmitter {
     address: string,
     spawned: SessionSpawn,
     onStderr: ((text: string) => void) | undefined,
-    target: { project: string; projectId: number; image?: string | null },
+    target: { project: string; projectId: number; image?: string | null; engine?: string; readOnly?: boolean },
   ) {
     super();
     if (!spawned.cwd) throw new Error('A session in a container needs a working directory.');
@@ -355,6 +355,30 @@ export function runCommandInContainer(
   onOutput: (text: string, stream: 'stdout' | 'stderr') => void,
   signal?: AbortSignal,
 ): Promise<CommandResult> {
+  return runInContainer(address, { kind: 'command', ...input }, input.timeoutMs, onOutput, signal);
+}
+
+/**
+ * Has the runner run one command of the new agent engine in the Project's container (protocol 2):
+ * as `runCommandInContainer`, but the runner chooses where it may write and the worker only adds
+ * what is closed. An older runner refuses it, which comes back as a failed command.
+ */
+export function runEngineCommandInContainer(
+  address: string,
+  input: Omit<Extract<RunnerRequest, { kind: 'engine-command' }>, 'kind'>,
+  onOutput: (text: string, stream: 'stdout' | 'stderr') => void,
+  signal?: AbortSignal,
+): Promise<CommandResult> {
+  return runInContainer(address, { kind: 'engine-command', ...input }, input.timeoutMs, onOutput, signal);
+}
+
+function runInContainer(
+  address: string,
+  request: RunnerRequest,
+  timeoutMs: number,
+  onOutput: (text: string, stream: 'stdout' | 'stderr') => void,
+  signal?: AbortSignal,
+): Promise<CommandResult> {
   return new Promise((resolve) => {
     let settled = false;
     let timedOut = false;
@@ -372,7 +396,7 @@ export function runCommandInContainer(
       timedOut = true;
       socket.write(encodeFrame(Frame.kill, 'SIGKILL'));
       setTimeout(() => settle({ kind: 'timed_out' }), 10_000).unref();
-    }, input.timeoutMs + 5_000);
+    }, timeoutMs + 5_000);
     const onAbort = () => {
       socket.write(encodeFrame(Frame.kill, 'SIGKILL'));
       settle({ kind: 'failed', reason: 'The command was given up on.' });
@@ -386,7 +410,7 @@ export function runCommandInContainer(
       else if (type === Frame.exit) {
         const { code } = JSON.parse(payload.toString('utf8')) as { code: number | null; signal: string | null };
         // The runner removes the container when time is up, so the exit is a kill and not a code.
-        if (timedOut || code === null || (code === 137 && Date.now() - started >= input.timeoutMs))
+        if (timedOut || code === null || (code === 137 && Date.now() - started >= timeoutMs))
           settle({ kind: 'timed_out' });
         else settle({ kind: 'finished', exitCode: code });
       } else if (type === Frame.error) {
@@ -407,7 +431,6 @@ export function runCommandInContainer(
     socket.on('close', () =>
       settle({ kind: 'failed', reason: 'The runner closed the connection before the command ended.' }),
     );
-    const request: RunnerRequest = { kind: 'command', ...input };
     socket.write(requestFrame(address, request));
   });
 }

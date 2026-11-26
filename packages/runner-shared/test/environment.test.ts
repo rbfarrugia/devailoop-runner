@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { MAX_ENVIRONMENT_LENGTH, environmentImageTag, environmentProblem, isEnvironmentImageOf } from '../src';
+import {
+  defaultBranchCheckoutOf,
+  MAX_ENVIRONMENT_LENGTH,
+  environmentImageTag,
+  environmentProblem,
+  isEnvironmentImageOf,
+} from '../src';
 
 const godot = [
   'FROM devailoop-agent-base',
@@ -84,5 +90,12 @@ describe("an Environment's image", () => {
     ]) {
       expect(isEnvironmentImageOf(42, image), image).toBe(false);
     }
+  });
+});
+
+describe('defaultBranchCheckoutOf', () => {
+  it('ignores trailing slashes of the data directory', () => {
+    expect(defaultBranchCheckoutOf('/data/', 'SHOP', 7)).toBe('/data/relevance-checks/SHOP/7');
+    expect(defaultBranchCheckoutOf('/data', 'SHOP', 7)).toBe('/data/relevance-checks/SHOP/7');
   });
 });

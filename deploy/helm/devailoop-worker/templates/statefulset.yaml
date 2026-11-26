@@ -1,0 +1,139 @@
+{{- if .Values.seccompProfile }}
+{{- fail "seccompProfile was renamed in chart 0.2.0: use seccomp.type and seccomp.localhostProfile (see docs/kubernetes-worker.md, \"The sandbox\")" }}
+{{- end }}
+{{- if .Values.appArmorProfile }}
+{{- fail "appArmorProfile was renamed in chart 0.2.0: use appArmor.type and appArmor.localhostProfile (see docs/kubernetes-worker.md, \"The sandbox\")" }}
+{{- end }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "devailoop-worker.fullname" . }}
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  # One credential is one worker identity: never more than one replica.
+  replicas: 1
+  # Required by the API; the worker takes no connections, so no Service is made.
+  serviceName: {{ include "devailoop-worker.fullname" . }}
+  selector:
+    matchLabels:
+      {{- include "devailoop-worker.selectorLabels" . | nindent 6 }}
+  updateStrategy:
+    type: RollingUpdate
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  template:
+    metadata:
+      labels:
+        {{- include "devailoop-worker.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        {{- if not .Values.existingSecret }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if .Values.seccompInstaller.enabled }}
+        checksum/seccomp: {{ include (print $.Template.BasePath "/seccomp-installer.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.serviceAccountName }}
+      serviceAccountName: {{ . | quote }}
+      {{- end }}
+      automountServiceAccountToken: false
+      {{- if .Values.userNamespaces.enabled }}
+      hostUsers: false
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsUser: 1001
+        runAsGroup: 1001
+        runAsNonRoot: true
+        fsGroup: 1001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: {{ .Values.seccomp.type }}
+          {{- if eq .Values.seccomp.type "Localhost" }}
+          localhostProfile: {{ required "seccomp.localhostProfile is required with type Localhost" .Values.seccomp.localhostProfile | quote }}
+          {{- end }}
+      containers:
+        - name: worker
+          image: "{{ required "image.repository is required: the worker image you built and pushed" .Values.image.repository }}:{{ required "image.tag is required: the worker image you built and pushed" .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            {{- if .Values.userNamespaces.enabled }}
+            procMount: Unmasked
+            {{- end }}
+            {{- if .Values.appArmor.type }}
+            appArmorProfile:
+              type: {{ .Values.appArmor.type }}
+              {{- if eq .Values.appArmor.type "Localhost" }}
+              localhostProfile: {{ required "appArmor.localhostProfile is required with type Localhost" .Values.appArmor.localhostProfile | quote }}
+              {{- end }}
+            {{- end }}
+          env:
+            - name: DEVAILOOP_SERVER_URL
+              value: {{ required "serverUrl is required: the server's address" .Values.serverUrl | quote }}
+            - name: DEVAILOOP_RUNNER
+              value: "off"
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          envFrom:
+            - secretRef:
+                name: {{ include "devailoop-worker.secretName" . }}
+          {{- if .Values.interruptOnStop }}
+          lifecycle:
+            preStop:
+              exec:
+                # SIGUSR2 makes the worker hand its Runs back and stop; wait for it to go. The signal is
+                # repeated, because PID 1 drops it until the entrypoint has set its handler (after the
+                # bundle fetch and SDK install).
+                command:
+                  - /bin/sh
+                  - -c
+                  - 'while kill -0 1 2>/dev/null; do kill -USR2 1; sleep 1; done'
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "devailoop-worker.selectorLabels" . | nindent 10 }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- with .Values.persistence.storageClassName }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}

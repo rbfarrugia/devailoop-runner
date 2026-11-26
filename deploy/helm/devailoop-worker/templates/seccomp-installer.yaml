@@ -1,0 +1,85 @@
+{{- if .Values.seccompInstaller.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "devailoop-worker.fullname" . }}-seccomp
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+data:
+  agent.json: |
+    {{- .Files.Get "files/agent.json" | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "devailoop-worker.fullname" . }}-seccomp
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "devailoop-worker.name" . }}-seccomp
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "devailoop-worker.name" . }}-seccomp
+        app.kubernetes.io/instance: {{ .Release.Name }}
+      annotations:
+        checksum/profile: {{ .Files.Get "files/agent.json" | sha256sum }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: installer
+          # The worker image itself, so that no other image has to be pulled.
+          image: "{{ required "image.repository is required: the worker image you built and pushed" .Values.image.repository }}:{{ required "image.tag is required: the worker image you built and pushed" .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /bin/sh
+            - -c
+            - 'while true; do install -D -m 0644 /profile/agent.json /host-seccomp/devailoop/agent.json; sleep 300; done'
+          securityContext:
+            runAsUser: 0
+            runAsNonRoot: false
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - DAC_OVERRIDE
+          {{- with .Values.seccompInstaller.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: profile
+              mountPath: /profile
+              readOnly: true
+            - name: host-seccomp
+              mountPath: /host-seccomp
+      volumes:
+        - name: profile
+          configMap:
+            name: {{ include "devailoop-worker.fullname" . }}-seccomp
+        - name: host-seccomp
+          hostPath:
+            path: {{ .Values.seccompInstaller.hostPath | quote }}
+            type: DirectoryOrCreate
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

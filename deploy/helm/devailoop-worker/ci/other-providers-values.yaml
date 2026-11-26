@@ -1,0 +1,12 @@
+serverUrl: https://devailoop.example.com
+image:
+  repository: registry.example.com/devailoop-worker
+  tag: "1"
+secrets:
+  enrolmentToken: dale_example
+  openaiApiKey: sk-example
+  googleApiKey: g-example
+  openrouterApiKey: sk-or-example
+  awsRegion: us-east-1
+  awsAccessKeyId: AKIAEXAMPLE
+  awsSecretAccessKey: example

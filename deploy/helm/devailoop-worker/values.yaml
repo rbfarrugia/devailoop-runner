@@ -1,0 +1,121 @@
+# One release is one worker: one StatefulSet with one replica, one /data volume and one credential.
+# For several workers, install the chart several times (a release name and a values file each).
+# See docs/kubernetes-worker.md.
+
+# The server's address, such as https://devailoop.example.com. Required.
+serverUrl: ""
+
+# The worker image, built by you from docker/worker.Dockerfile and pushed to your own registry:
+# DevAILoop publishes none. Both are required; there is no default tag, so that a moved tag
+# cannot change what runs.
+image:
+  repository: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+# Secrets for pulling the image from a private registry: a list of { name: <secret> }.
+imagePullSecrets: []
+
+# The settings that are secret. Either name a Secret you made (existingSecret), with the keys
+# DEVAILOOP_ENROLMENT_TOKEN, ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN, OPENAI_API_KEY,
+# GOOGLE_GENERATIVE_AI_API_KEY, OPENROUTER_API_KEY, AWS_REGION, AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID,
+# AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY (only those that apply), or fill in secrets and the chart makes one.
+# After changing an existing Secret, run `kubectl -n <namespace> rollout restart statefulset/<release>-devailoop-worker`.
+existingSecret: ""
+secrets:
+  # From Workers on the server: single use, valid 24 hours, ignored once the worker has enrolled.
+  enrolmentToken: ""
+  # Set at least one provider's credential. The Organisation chooses its provider in Settings.
+  # Anthropic: one or both.
+  anthropicApiKey: ""
+  claudeCodeOauthToken: ""
+  # OpenAI, Google and OpenRouter (the server must have DEVAILOOP_NEW_ENGINE_PROVIDERS=1).
+  openaiApiKey: ""
+  googleApiKey: ""
+  openrouterApiKey: ""
+  # AWS Bedrock: awsRegion, and one of bedrockApiKey, awsAccessKeyId with awsSecretAccessKey (and awsSessionToken),
+  # or none of them when the pod's service account has an IAM role (IRSA, see serviceAccountName below).
+  awsRegion: ""
+  bedrockApiKey: ""
+  awsAccessKeyId: ""
+  awsSecretAccessKey: ""
+  awsSessionToken: ""
+  # Optional: a GitHub App made elsewhere (the key is the .pem's contents).
+  githubAppId: ""
+  githubAppPrivateKey: ""
+
+# Other worker settings (the table in docs/remote-worker.md): a list of Kubernetes EnvVars.
+# DEVAILOOP_RUNNER is set by the chart to off, so that sessions run inside the pod.
+extraEnv: []
+
+# /data holds the worker's credential, the worker bundle (/data/bundle), the Agent SDK and Claude
+# Code per version (/data/sdk), mirrors, working copies and transcripts. Keep it: Tickets are
+# bound to the worker that holds their working copy. It is kept when the release is uninstalled.
+persistence:
+  size: 100Gi
+  # Empty uses the cluster's default storage class.
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+
+# All of a worker's sessions run at once in this pod and share these limits: about 1 GiB of
+# memory for each session that runs at once (the concurrent-work setting on the Workers page).
+resources:
+  requests:
+    cpu: "1"
+    memory: 2Gi
+  limits:
+    memory: 8Gi
+
+# The sandbox the Agent's commands run in (bubblewrap) needs four things of the pod, which the
+# values below give (docs/kubernetes-worker.md, "The sandbox"): a system-call filter that allows
+# creating namespaces, no AppArmor profile that refuses its mounts, a /proc that is not masked
+# (a user-namespaced pod), and a node that allows unprivileged user namespaces.
+#
+# type is Localhost (the profile at localhostProfile under the kubelet's seccomp folder, made from
+# apps/runner/seccomp/agent.json: see seccompInstaller), RuntimeDefault (refuses the sandbox's
+# namespaces on most runtimes) or Unconfined (works, but no filter, and "baseline" Pod Security
+# refuses it).
+seccomp:
+  type: Localhost
+  localhostProfile: devailoop/agent.json
+# Kubernetes 1.30 and later. Unconfined, RuntimeDefault or Localhost (with localhostProfile); the
+# runtime's default profile on Ubuntu, Debian and COS nodes refuses the sandbox's mounts. Empty
+# type leaves the field out (use it for SELinux or nodes without AppArmor). "baseline" Pod Security
+# refuses Unconfined.
+appArmor:
+  type: Unconfined
+  localhostProfile: ""
+userNamespaces:
+  # hostUsers: false with procMount: Unmasked, the only unprivileged way to unmask /proc, which the
+  # sandbox's fresh /proc mount needs. Needs Kubernetes 1.33, containerd 2.0 or CRI-O 1.25, Linux 6.3
+  # on the nodes, and a /data volume on a filesystem with idmap mounts (not NFS or EFS).
+  enabled: true
+# A DaemonSet that copies the seccomp profile (files/agent.json) to every node it may run on, since
+# Kubernetes has no API for it. It runs as root with a hostPath, which "baseline" Pod Security
+# refuses. Off: put the profile on the nodes another way.
+seccompInstaller:
+  enabled: false
+  # The kubelet's seccomp folder on the node; change it for a kubelet with another root directory.
+  hostPath: /var/lib/kubelet/seccomp
+  resources: {}
+
+# When the pod is stopped, a preStop hook asks the worker to hand its Runs back (SIGUSR2): they
+# go back in the queue without spending a restart. Set false to let SIGTERM stop it at once.
+interruptOnStop: true
+# What the worker needs to hand its Runs back: up to 60 seconds of waiting, and the rest.
+terminationGracePeriodSeconds: 120
+
+# A ServiceAccount to run as, if the cluster needs one. The worker never calls the Kubernetes API,
+# so no token is mounted.
+serviceAccountName: ""
+# For Bedrock without keys (IRSA): make a service account annotated with eks.amazonaws.com/role-arn, whose role may
+# call bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream, name it here and set secrets.awsRegion.
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
+podLabels: {}
+
+nameOverride: ""
+fullnameOverride: ""

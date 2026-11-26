@@ -37,6 +37,7 @@ import {
   type AgentContainerSettings,
   DEFAULT_CONTAINER_SETTINGS,
 } from './docker-args';
+import { type EngineProfile, profileOf } from './engines';
 import {
   type BaseExport,
   builderName,
@@ -45,6 +46,7 @@ import {
   ensureBuilder,
   exportBase,
 } from './builder';
+export { builderName } from './builder';
 import { baseImageId, isOwnedBy, keepListProblem, otherInstances, ownersOf, pruneEnvironmentImages } from './images';
 import {
   type BaseImageReply,
@@ -261,7 +263,7 @@ export function createRunner(options: RunnerOptions): Server {
    * named and labelled it, never in an image of anyone else's choosing.
    */
   async function imageProblem(
-    request: Extract<RunnerRequest, { kind: 'session' | 'command' }>,
+    request: Extract<RunnerRequest, { kind: 'session' | 'command' | 'engine-command' }>,
   ): Promise<string | null> {
     const { image, project, projectId } = request;
     if (image === undefined || image === null || image === options.image) return null;
@@ -296,6 +298,12 @@ export function createRunner(options: RunnerOptions): Server {
     const refuse = (message: string) => socket.end(encodeFrame(Frame.error, JSON.stringify({ message })));
 
     // The Project decides the Agent's home and which working copies are its own, so a session without one has none to be given.
+    let profile: EngineProfile;
+    try {
+      profile = profileOf(request.engine);
+    } catch (error) {
+      return refuse((error as Error).message);
+    }
     if (typeof request.project !== 'string' || !PROJECT_CODE_PATTERN.test(request.project)) {
       return refuse('a session must name its Project by its code');
     }
@@ -313,7 +321,7 @@ export function createRunner(options: RunnerOptions): Server {
     if (socket.destroyed) return;
     const image = request.image || options.image;
 
-    const env = allowedEnv(request.env ?? {});
+    const env = allowedEnv(request.env ?? {}, profile);
     const name = containerName('session');
     const child = options.docker.spawn(
       sessionRunArgs({
@@ -325,7 +333,9 @@ export function createRunner(options: RunnerOptions): Server {
         cwd: request.cwd,
         env,
         args: request.args,
+        profile,
         limits,
+        readOnly: request.readOnly === true,
       }),
       env,
     );
@@ -412,7 +422,7 @@ export function createRunner(options: RunnerOptions): Server {
   /** Runs a Project's command in a container of its own, streaming the output, until it ends or its time is up. */
   async function serveCommand(
     socket: Socket,
-    request: Extract<RunnerRequest, { kind: 'command' }>,
+    request: Extract<RunnerRequest, { kind: 'command' | 'engine-command' }>,
     reader: { onFrame?: (type: number, payload: Buffer) => void },
   ) {
     const early: [number, Buffer][] = [];
@@ -420,7 +430,13 @@ export function createRunner(options: RunnerOptions): Server {
     const refuse = (message: string) => socket.end(encodeFrame(Frame.error, JSON.stringify({ message })));
     if (typeof request.project !== 'string' || !PROJECT_CODE_PATTERN.test(request.project))
       return refuse('a command must name its Project by its code');
-    const problem = cwdProblem(request.cwd, request.project) ?? commandListsProblem(request);
+    const problem =
+      cwdProblem(request.cwd, request.project) ??
+      commandListsProblem(
+        request.kind === 'engine-command'
+          ? { ...request, denyWrite: request.denyWrite, readOnly: request.readOnly }
+          : request,
+      );
     if (problem) return refuse(problem);
     let imageRefused: string | null;
     try {
@@ -444,6 +460,7 @@ export function createRunner(options: RunnerOptions): Server {
         script: request.script,
         allowedDomains: request.allowedDomains,
         denyRead: request.denyRead,
+        ...(request.kind === 'engine-command' ? { denyWrite: request.denyWrite, readOnly: request.readOnly } : {}),
       }),
       {},
     );
@@ -777,6 +794,7 @@ export function createRunner(options: RunnerOptions): Server {
       const makes =
         request.kind === 'session' ||
         request.kind === 'command' ||
+        request.kind === 'engine-command' ||
         request.kind === 'build-image' ||
         request.kind === 'check-local-llm';
       if (makes) {
@@ -793,7 +811,7 @@ export function createRunner(options: RunnerOptions): Server {
       function dispatch(request: RunnerRequest) {
         if (request.kind === 'session') {
           serveSession(socket, request, state).catch(failed);
-        } else if (request.kind === 'command') {
+        } else if (request.kind === 'command' || request.kind === 'engine-command') {
           serveCommand(socket, request, state).catch(failed);
         } else if (request.kind === 'hello') {
           const reply: HelloReply = {

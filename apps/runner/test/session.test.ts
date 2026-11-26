@@ -102,6 +102,24 @@ describe('a session through the runner', () => {
     expect(args.join(' ')).not.toContain('postgres://secret');
   });
 
+  it('serves a request that names the claude-code engine, and refuses an unknown one', async () => {
+    const { docker, spawned } = fakeDocker(ECHO);
+    const address = await listen(docker);
+    const served = new ContainerProcess(address, spawnOptions(), undefined, { ...SHOP, engine: 'claude-code' });
+    const exit = exited(served);
+    served.stdin.end();
+    expect(await exit).toEqual([7, null]);
+    expect(spawned[0]!.args.slice(-3)).toEqual(['claude', '--output-format', 'stream-json']);
+
+    const refused = new ContainerProcess(address, spawnOptions(), undefined, { ...SHOP, engine: 'other' });
+    const failure = new Promise<Error>((resolve) => refused.once('error', resolve));
+    refused.stdin.end();
+    expect((await failure).message).toBe(
+      'The runner refused the session: the runner has no engine profile named "other"',
+    );
+    expect(spawned).toHaveLength(1);
+  });
+
   it('drops the script path when the SDK names a JavaScript runtime as the command', async () => {
     const { docker, spawned } = fakeDocker(ECHO);
     const process = new ContainerProcess(
@@ -217,8 +235,8 @@ describe('a session through the runner', () => {
     const { args } = spawned[0]!;
     expect(args.filter((arg, i) => args[i - 1] === '--mount')).toEqual([
       'type=tmpfs,target=/data,tmpfs-size=1m,tmpfs-mode=0555',
-      'type=volume,source=devailoop_worker-data,target=/data/claude-configs/SHOP,volume-subpath=claude-configs/SHOP',
-      'type=volume,source=devailoop_worker-data,target=/data/projects/SHOP,volume-subpath=projects/SHOP',
+      'type=volume,source=devailoop_worker-data,target=/data/claude-configs/SHOP,volume-subpath=claude-configs/SHOP,volume-nocopy',
+      'type=volume,source=devailoop_worker-data,target=/data/projects/SHOP,volume-subpath=projects/SHOP,volume-nocopy',
     ]);
   });
 

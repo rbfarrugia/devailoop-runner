@@ -51,6 +51,10 @@ describe('the docker run for a session', () => {
     expect(
       mounts.filter((mount) => mount.startsWith('type=volume')).every((mount) => mount.includes(',volume-subpath=')),
     ).toBe(true);
+    // Without it Docker copies the image's directory into an empty one and makes it root's, so the worker could not clone into a chat's empty checkout directory.
+    expect(
+      mounts.filter((mount) => mount.startsWith('type=volume')).every((mount) => mount.endsWith(',volume-nocopy')),
+    ).toBe(true);
     expect(beforeImage.join(' ')).toContain(`--security-opt seccomp=${SECCOMP_PROFILE}`);
     expect(beforeImage.join(' ')).not.toContain('seccomp=unconfined');
     expect(beforeImage).not.toContain('--privileged');
@@ -127,8 +131,8 @@ describe("a Project's own Agent home", () => {
     const mounts = args.filter((arg, i) => args[i - 1] === '--mount');
     expect(mounts).toEqual([
       'type=tmpfs,target=/data,tmpfs-size=1m,tmpfs-mode=0555',
-      'type=volume,source=v,target=/data/claude-configs/SHOP,volume-subpath=claude-configs/SHOP',
-      'type=volume,source=v,target=/data/projects/SHOP,volume-subpath=projects/SHOP',
+      'type=volume,source=v,target=/data/claude-configs/SHOP,volume-subpath=claude-configs/SHOP,volume-nocopy',
+      'type=volume,source=v,target=/data/projects/SHOP,volume-subpath=projects/SHOP,volume-nocopy',
     ]);
   });
 
@@ -144,7 +148,7 @@ describe("a Project's own Agent home", () => {
     });
     const mounts = args.filter((arg, i) => args[i - 1] === '--mount');
     expect(mounts.at(-1)).toBe(
-      'type=volume,source=v,target=/data/chat-without-working-copy,volume-subpath=chat-without-working-copy',
+      'type=volume,source=v,target=/data/chat-without-working-copy,volume-subpath=chat-without-working-copy,volume-nocopy',
     );
     expect(mounts.join(' ')).not.toContain('working-copies');
     expect(mounts.join(' ')).not.toContain('mirrors');
@@ -164,7 +168,7 @@ describe("a Project's own Agent home", () => {
     expect(configs(home('BLOG'))).toEqual(['CLAUDE_CONFIG_DIR=/data/claude-configs/BLOG']);
     const mounts = home('BLOG').filter((arg, i, args) => args[i - 1] === '--mount');
     expect(mounts).toContain(
-      'type=volume,source=v,target=/data/claude-configs/BLOG,volume-subpath=claude-configs/BLOG',
+      'type=volume,source=v,target=/data/claude-configs/BLOG,volume-subpath=claude-configs/BLOG,volume-nocopy',
     );
     expect(mounts.join(' ')).not.toMatch(/target=\/data\/claude[,/]/);
   });
@@ -500,5 +504,29 @@ describe("the runner's seccomp profile", () => {
     ]) {
       expect(allowed.has(name), name).toBe(false);
     }
+  });
+});
+
+describe("a code review's container", () => {
+  const cwd = '/data/projects/SHOP/working-copies/SHOP-1';
+  const base = { name: 's', project: 'SHOP', image: 'devailoop-agent-base', dataVolume: 'v', cwd };
+  const mounts = (run: string[]) => run.filter((_, i) => run[i - 1] === '--mount');
+  const copy = `type=volume,source=v,target=${cwd},volume-subpath=projects/SHOP/working-copies/SHOP-1,volume-nocopy,readonly`;
+
+  it('mounts the working copy read-only over the Project mount, a session or an engine command', () => {
+    const session = sessionRunArgs({ ...base, env: {}, args: [], readOnly: true });
+    const command = commandRunArgs({ ...base, script: 'true', allowedDomains: [], denyRead: [], readOnly: true });
+    for (const run of [session, command]) {
+      expect(mounts(run)).toContain(copy);
+      // The Project's own mount, home included, stays writable.
+      expect(mounts(run).filter((m) => m.includes('target=/data/projects/SHOP,'))).toEqual([
+        'type=volume,source=v,target=/data/projects/SHOP,volume-subpath=projects/SHOP,volume-nocopy',
+      ]);
+    }
+  });
+
+  it('mounts nothing read-only otherwise', () => {
+    const session = sessionRunArgs({ ...base, env: {}, args: [] });
+    expect(mounts(session).some((m) => m.includes('readonly'))).toBe(false);
   });
 });

@@ -34,7 +34,7 @@ export const Frame = {
  * runner-check.ts) only when it starts sending a request that older runners do not know.
  * Version 1 is every request below, `hello` included.
  */
-export const RUNNER_PROTOCOL_VERSION = 1;
+export const RUNNER_PROTOCOL_VERSION = 2;
 
 export type FrameType = (typeof Frame)[keyof typeof Frame];
 
@@ -55,6 +55,13 @@ export type RunnerRequest =
       project: string;
       projectId?: number;
       image?: string | null;
+      /** The runner's engine profile to run; absent means `claude-code`, which is all an older runner knows. */
+      engine?: string;
+      /**
+       * A code review: the runner mounts the working copy read-only (the home stays writable), under the
+       * sandbox's own `denyWrite`. An older runner ignores it, and the sandbox alone holds.
+       */
+      readOnly?: boolean;
     }
   /**
    * Run a shell script (a Project's Test command) in a working copy of `project`, in its
@@ -71,6 +78,26 @@ export type RunnerRequest =
       image?: string | null;
       allowedDomains: string[];
       denyRead: string[];
+    }
+  /**
+   * Protocol 2. Run one command of the new agent engine (whose loop and file tools stay in the worker) in
+   * a working copy of `project`, in its Environment image, under `srt` and with no credential. Unlike
+   * `command`, the runner decides where it may write (the home and the working copy, or nowhere when
+   * `readOnly`, when the working copy is also mounted read-only); the worker can only add to what is closed: `denyRead` and `denyWrite`. An older runner
+   * refuses the kind, so the sandbox is never weaker than asked for.
+   */
+  | {
+      kind: 'engine-command';
+      cwd: string;
+      script: string;
+      timeoutMs: number;
+      project: string;
+      projectId?: number;
+      image?: string | null;
+      allowedDomains: string[];
+      denyRead: string[];
+      denyWrite: string[];
+      readOnly: boolean;
     }
   /** Whether the Agent's sandbox can work in the Agent's image. */
   | { kind: 'check-sandbox' }

@@ -163,5 +163,10 @@ export const MIRRORS_DIR = 'mirrors';
 /** Where each relevance check's checkout of the default branch is, in the data directory: `relevance-checks/<PROJECT>/<question id>`. Removed when the answer ends. */
 export const RELEVANCE_CHECKS_DIR = 'relevance-checks';
 
+/** A question's checkout of the default branch, given the data directory. Its path depends only on the Project and the question, so it is known before the checkout is made. */
+export function defaultBranchCheckoutOf(dataDir: string, projectCode: string, questionId: number): string {
+  return `${dataDir.replace(/\/+$/, '')}/${RELEVANCE_CHECKS_DIR}/${projectCode}/${questionId}`;
+}
+
 /** Where a chat on a Ticket that has no working copy is answered from, in the data directory. Always empty. */
 export const CHAT_WITHOUT_WORKING_COPY_DIR = 'chat-without-working-copy';
