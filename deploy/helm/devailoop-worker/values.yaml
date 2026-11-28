@@ -59,6 +59,8 @@ persistence:
 
 # All of a worker's sessions run at once in this pod and share these limits: about 1 GiB of
 # memory for each session that runs at once (the concurrent-work setting on the Workers page).
+# Chat sessions are part of those sessions; a worker without a reservation also answers up to 4
+# chat questions beside its builds.
 resources:
   requests:
     cpu: "1"

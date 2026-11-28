@@ -1,5 +1,6 @@
 {
   "name": "@devailoop/runner-shared",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "exports": {
