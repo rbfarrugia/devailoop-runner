@@ -342,19 +342,30 @@ export function commandSandboxSettings(input: {
   // offered and then denied, `srt` makes its placeholders for absent files (`.bashrc`) inside the read-only
   // bind of it, which bubblewrap cannot create, so no command starts.
   const cwdDenied = (input.denyWrite ?? []).includes(input.cwd);
-  return JSON.stringify({
-    network: { allowedDomains: input.allowedDomains, deniedDomains: [] },
-    filesystem: {
-      denyRead: [claudeConfigOf(DATA_DIR, input.project), ...input.denyRead],
-      allowWrite: input.readOnly ? [] : [agentHomeOf(DATA_DIR, input.project), ...(cwdDenied ? [] : [input.cwd])],
-      denyWrite: input.denyWrite ?? [],
-      // Only for the new engine's commands (`readOnly` is set): the worker hides the whole data directory, and
-      // `srt` puts an empty directory over it, so what the session may read is given back, read-only ones too.
-      // The worker's own `allowRead` is never used.
-      ...(input.readOnly === undefined ? {} : { allowRead: [agentHomeOf(DATA_DIR, input.project), input.cwd] }),
-    },
+  return srtSettings(input.allowedDomains, {
+    denyRead: [claudeConfigOf(DATA_DIR, input.project), ...input.denyRead],
+    allowWrite: input.readOnly ? [] : [agentHomeOf(DATA_DIR, input.project), ...(cwdDenied ? [] : [input.cwd])],
+    denyWrite: input.denyWrite ?? [],
+    // Only for the new engine's commands (`readOnly` is set): the worker hides the whole data directory, and
+    // `srt` puts an empty directory over it, so what the session may read is given back, read-only ones too.
+    // The worker's own `allowRead` is never used.
+    ...(input.readOnly === undefined ? {} : { allowRead: [agentHomeOf(DATA_DIR, input.project), input.cwd] }),
   });
 }
+
+/**
+ * The one place that shapes `srt` settings, for a command and for the sandbox check. A restricted network starts
+ * srt's proxy (socat), and no `allowAllUnixSockets` has it run `apply-seccomp`: what a session's commands go through.
+ */
+function srtSettings(
+  allowedDomains: string[],
+  filesystem: { denyRead: string[]; allowWrite: string[]; denyWrite: string[]; allowRead?: string[] },
+): string {
+  return JSON.stringify({ network: { allowedDomains, deniedDomains: [] }, filesystem });
+}
+
+/** The settings of the sandbox check's command: the same shape as a session's, with no network and no paths. */
+export const sandboxCheckSettings = (): string => srtSettings([], { denyRead: [], allowWrite: [], denyWrite: [] });
 
 /** Why a `command` request's lists are refused, or null: plain strings, and absolute paths where paths are meant. */
 export function commandListsProblem(input: {
@@ -441,11 +452,94 @@ export function commandRunArgs(input: {
   ];
 }
 
-/** The same commands the worker's own check runs, in the Agent's image. */
+/**
+ * The `docker run` for a session's container of the new engine: the mounts and options of a command's
+ * container, kept alive for `engine-exec` to run commands in. No variable of the worker's, and
+ * no stdin; `docker exec` brings each command and its sandbox settings.
+ */
+export function engineContainerRunArgs(input: {
+  limits?: AgentContainerSettings;
+  name: string;
+  project: string;
+  image: string;
+  dataVolume: string;
+  instance?: string;
+  cwd: string;
+  readOnly: boolean;
+}): string[] {
+  return [
+    'run',
+    '--name',
+    input.name,
+    ...fixedOptions(input.dataVolume, input.instance, input.limits),
+    ...sessionDataOptions(input.dataVolume, input.project, input.cwd, undefined, input.readOnly),
+    '--workdir',
+    input.cwd,
+    '--entrypoint',
+    'sleep',
+    input.image,
+    'infinity',
+  ];
+}
+
+/**
+ * What `engine-exec` runs in the container: `setsid` makes the command's own session and process group, whose
+ * leader writes its pid to $3 (so that the group can be killed without the container) and then runs `srt`.
+ * The settings file is made for this command and removed with it. The settings arrive as $1, the script as $2.
+ */
+const EXEC_WRAPPER =
+  'exec setsid -w sh -c \'echo $$ > "$3" && f="$(mktemp)" && printf "%s" "$1" > "$f" && srt --settings "$f" bash -c "$2"; code=$?; rm -f "$f" "$3"; exit $code\' sh "$1" "$2" "$3"';
+
+/** Where a command's group leader writes its pid, in the directory the Agent's image creates for the sandbox. */
+export const execPidFile = (id: string) => `${SANDBOX_TMPDIR}/exec-${id}.pid`;
+
+/** The `docker exec` of one command in a session container, with `srt` settings made afresh for it. */
+export function engineExecArgs(input: {
+  name: string;
+  project: string;
+  cwd: string;
+  script: string;
+  allowedDomains: string[];
+  denyRead: string[];
+  denyWrite: string[];
+  readOnly: boolean;
+  pidFile: string;
+}): string[] {
+  return [
+    'exec',
+    '--workdir',
+    input.cwd,
+    input.name,
+    'sh',
+    '-c',
+    EXEC_WRAPPER,
+    'sh',
+    commandSandboxSettings(input),
+    input.script,
+    input.pidFile,
+  ];
+}
+
+/**
+ * The `docker exec` that kills the process group of the command that wrote its pid to `pidFile`. No `--`: the
+ * `kill` of dash (the image's /bin/sh) does not accept it, and fails with "Illegal number".
+ */
+export function engineExecKillArgs(name: string, pidFile: string): string[] {
+  return ['exec', name, 'sh', '-c', 'kill -KILL "-$(cat "$1")" 2>/dev/null; rm -f "$1"', 'sh', pidFile];
+}
+
+/**
+ * The same commands the worker's own check runs, in the Agent's image, and then a real command through `srt`, as a
+ * session runs it (its settings arrive as $1). `srt`'s `apply-seccomp` makes a nested user namespace, which some
+ * hosts refuse although the plain `bwrap` above passes. What `srt` said, cut to 4000 bytes, goes to stderr.
+ */
 const SANDBOX_CHECK_SCRIPT = [
   'socat -V >/dev/null 2>&1 || { echo "socat, which the sandbox needs, is not usable" >&2; exit 3; }',
   'bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --unshare-net --unshare-pid true || exit 4',
   `test -d ${SANDBOX_TMPDIR} && test -w ${SANDBOX_TMPDIR} || { echo "the Agent's image must create ${SANDBOX_TMPDIR}, owned by agent; build it on devailoop-agent-base" >&2; exit 5; }`,
+  'f="$(mktemp)" && printf "%s" "$1" > "$f" || { echo "cannot write the settings for srt" >&2; exit 6; }',
+  'said="$(srt --settings "$f" bash -c true 2>&1)" || { rm -f "$f"; printf "%s\\n" "$said" | head -c 4000 >&2; exit 6; }',
+  'rm -f "$f"',
 ].join('\n');
 
 /** Every Environment image the runner builds carries this label, naming its Project's id. */
@@ -509,6 +603,8 @@ export function sandboxCheckArgs(input: {
     input.image,
     '-c',
     SANDBOX_CHECK_SCRIPT,
+    'sh',
+    sandboxCheckSettings(),
   ];
 }
 

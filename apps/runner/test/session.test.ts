@@ -281,6 +281,29 @@ describe("the sandbox check in the Agent's image", () => {
     expect(check).toEqual({ available: false, reason: `In the Agent's image: ${said}` });
   });
 
+  it("fails, with srt's own line and a pointer to the docs, when the host refuses the nested user namespace", async () => {
+    const said =
+      'apply-seccomp: write /proc/self/setgroups (nested userns is capability-restricted; caller must provide CAP_SYS_ADMIN)';
+    const { docker } = fakeDocker(ECHO, {
+      image: { code: 0, stdout: 'sha256:abc\n' },
+      run: { code: 6, stderr: `Error: something first\n${said}\n` },
+    });
+    const check = await checkSandboxInContainer(await listen(docker));
+    expect(check).toEqual({ available: false, reason: expect.stringContaining(said) });
+    expect(check).toMatchObject({ reason: expect.stringContaining('docs/install.md, "Ubuntu 26.04 hosts"') });
+    expect(check).toMatchObject({ reason: expect.stringContaining('Restart the runner') });
+  });
+
+  it("fails with srt's first line and no Ubuntu pointer for any other srt failure", async () => {
+    const { docker } = fakeDocker(ECHO, {
+      image: { code: 0, stdout: 'sha256:abc\n' },
+      run: { code: 6, stderr: 'Error: listen EPERM: operation not permitted\n' },
+    });
+    const check = await checkSandboxInContainer(await listen(docker));
+    expect(check).toEqual({ available: false, reason: expect.stringContaining('listen EPERM') });
+    expect(check).not.toMatchObject({ reason: expect.stringContaining('Ubuntu 26.04') });
+  });
+
   it('fails when the image is not there', async () => {
     const { docker } = fakeDocker(ECHO, { image: { code: 1, stderr: 'Error: No such image: devailoop-agent-base\n' } });
     const check = await checkSandboxInContainer(await listen(docker));

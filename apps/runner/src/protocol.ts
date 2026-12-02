@@ -34,7 +34,7 @@ export const Frame = {
  * runner-check.ts) only when it starts sending a request that older runners do not know.
  * Version 1 is every request below, `hello` included.
  */
-export const RUNNER_PROTOCOL_VERSION = 2;
+export const RUNNER_PROTOCOL_VERSION = 3;
 
 export type FrameType = (typeof Frame)[keyof typeof Frame];
 
@@ -99,6 +99,41 @@ export type RunnerRequest =
       denyWrite: string[];
       readOnly: boolean;
     }
+  /**
+   * Protocol 3. A container of its own for one session of the new agent engine, which runs every
+   * command of that session (`engine-exec`) instead of one container for each. The connection stays
+   * open after the reply `{ handle }` and is the container's lease: when it closes, for whatever reason,
+   * the runner removes the container. Made as an `engine-command` container is (the same mounts, no
+   * variable of the worker's, the image the runner checked), and fixed for its life: its Project, working
+   * directory, `readOnly` and image. A read-only container has the working copy mounted read-only.
+   */
+  | {
+      kind: 'engine-container';
+      cwd: string;
+      project: string;
+      projectId?: number;
+      image?: string | null;
+      readOnly: boolean;
+    }
+  /**
+   * Protocol 3. One command in the container `handle` names, on a connection of its own, with the
+   * frames and the rules of `engine-command`, worked out afresh for this command. Refused when the
+   * handle is not of a container whose connection is still open, or when `cwd`, `project` or `readOnly`
+   * are not the container's own. There is no image: the container has its own. Kill, time-out or a
+   * dropped connection end only this command's process group; the container stays.
+   */
+  | {
+      kind: 'engine-exec';
+      handle: string;
+      cwd: string;
+      script: string;
+      timeoutMs: number;
+      project: string;
+      allowedDomains: string[];
+      denyRead: string[];
+      denyWrite: string[];
+      readOnly: boolean;
+    }
   /** Whether the Agent's sandbox can work in the Agent's image. */
   | { kind: 'check-sandbox' }
   /**
@@ -130,6 +165,11 @@ export type RunnerRequest =
    * (same network path), given as the session would reach it: loopback is already host.docker.internal.
    */
   | { kind: 'check-local-llm'; host: string; port: number; model: string };
+
+/** The runner's answer to `engine-container`: the handle `engine-exec` names the container by. */
+export interface EngineContainerReply {
+  handle: string;
+}
 
 /** How a Local LLM answered the check: it did, or it could not be reached, or it refused with an HTTP status. */
 export type LocalLlmCheckReply =

@@ -96,8 +96,8 @@ async function listen(docker: Docker): Promise<string> {
 }
 
 describe('running an engine command through the runner', () => {
-  it('is protocol 2', () => {
-    expect(RUNNER_PROTOCOL_VERSION).toBe(2);
+  it('is a protocol that has engine-command (2 or later)', () => {
+    expect(RUNNER_PROTOCOL_VERSION).toBeGreaterThanOrEqual(2);
   });
 
   it('streams the output, reports the exit code and starts the container with the sandbox it was asked for', async () => {

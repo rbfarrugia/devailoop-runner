@@ -2,7 +2,7 @@ FROM node:24-bookworm-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git bubblewrap socat ripgrep ca-certificates procps curl \
  && rm -rf /var/lib/apt/lists/* \
- && npm install -g pnpm@10.33.2 \
+ && npm install -g pnpm@10.33.2 @anthropic-ai/sandbox-runtime@0.0.82 \
  && useradd --uid 1001 --create-home --shell /bin/bash agent \
  && mkdir /data && chown agent:agent /data
 COPY --chmod=755 <<'EOF' /usr/local/bin/devailoop-entrypoint.mjs

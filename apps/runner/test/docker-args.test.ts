@@ -11,7 +11,9 @@ import {
   dockerVersionProblem,
   localLlmCheckArgs,
   localLlmCheckProblem,
+  commandSandboxSettings,
   sandboxCheckArgs,
+  sandboxCheckSettings,
   sessionRunArgs,
 } from '../src/docker-args';
 
@@ -105,12 +107,31 @@ describe('the docker run for a session', () => {
   });
 
   it("checks that the image has the directory for the sandbox's sockets, saying how to fix it", () => {
-    const script = sandboxCheckArgs({ name: 'c', image: 'devailoop-agent-base', owner: 'v' }).at(-1)!;
+    const script = sandboxCheckArgs({ name: 'c', image: 'devailoop-agent-base', owner: 'v' }).at(-3)!;
     expect(script).toContain('test -d /var/lib/devailoop-sandbox && test -w /var/lib/devailoop-sandbox');
     expect(script).toContain(
       "the Agent's image must create /var/lib/devailoop-sandbox, owned by agent; build it on devailoop-agent-base",
     );
     expect(script).toContain('exit 5');
+  });
+
+  it('then runs a real command through srt as a session does, with settings of the same shape, and fails with exit 6', () => {
+    const check = sandboxCheckArgs({ name: 'c', image: 'devailoop-agent-base', owner: 'v' });
+    const script = check.at(-3)!;
+    expect(script).toContain('srt --settings "$f" bash -c true');
+    expect(script).toContain('exit 6');
+    expect(script.indexOf('exit 5')).toBeLessThan(script.indexOf('srt --settings'));
+    // The settings are an argument ($1), never part of the shell text.
+    expect(check.slice(-2)).toEqual(['sh', sandboxCheckSettings()]);
+    const session = JSON.parse(
+      commandSandboxSettings({ project: 'SHOP', cwd: '/data/x', allowedDomains: ['a.test'], denyRead: [] }),
+    );
+    const settings = JSON.parse(sandboxCheckSettings());
+    expect(Object.keys(settings)).toEqual(Object.keys(session));
+    expect(Object.keys(settings.network)).toEqual(Object.keys(session.network));
+    expect(Object.keys(settings.filesystem)).toEqual(['denyRead', 'allowWrite', 'denyWrite']);
+    expect(settings.network.allowedDomains).toEqual([]);
+    expect(JSON.stringify(settings)).not.toContain('allowAllUnixSockets');
   });
 });
 
@@ -368,7 +389,7 @@ describe('what a container may take from the host', () => {
   });
 
   it("checks the namespaces and mounts the Agent's sandbox makes", () => {
-    expect(runs().check.at(-1)).toContain('--tmpfs /tmp --unshare-net --unshare-pid');
+    expect(runs().check.at(-3)).toContain('--tmpfs /tmp --unshare-net --unshare-pid');
   });
 
   it("reads the settings from the runner's environment, with defaults, and refuses what it cannot use", () => {

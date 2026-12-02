@@ -6,18 +6,22 @@
 # With --server-dir (or --server, for an image), it checks the published server image instead, which holds the
 # source of the server and the web app on purpose, but nothing that must stay private: no apps/licensing, no
 # .env, .secrets, .git or .npmrc, no key or token, no Claude Code, and a worker bundle that passes --tarball
-# and holds no native (.node) file. See docs/ci-cd.md.
+# and holds no native (.node) file; --server also checks each layer of the image on its own (--layers).
+# See docs/ci-cd.md.
 # Usage: docker/check-image-source.sh <image>   (lists the files with `docker create` and
 # `docker export`, so nothing in the image is run), or
 #        docker/check-image-source.sh --list <file>   (a list of paths, one per line), or
 #        docker/check-image-source.sh --tarball <file.tar.gz>, or
 #        docker/check-image-source.sh --server <image>   (the server image, exported like <image>), or
-#        docker/check-image-source.sh --server-dir <dir>   (its files, laid out as in the image, under app/).
+#        docker/check-image-source.sh --server-dir <dir>   (its files, laid out as in the image, under app/), or
+#        docker/check-image-source.sh --layers <dir>   (an image's `docker save`, unpacked into <dir>).
 set -eu
 
-# The server image's rules, applied to a directory laid out as the image is.
-check_server_dir() {
+# The server image's rules for paths and contents, applied to a directory laid out as the image (or one of
+# its layers) is. Prints what breaks them, one per line, each prefixed with $2.
+server_findings() {
   dir="$1"
+  prefix="${2:-}"
   found=""
   add() { found="$found
 $1"; }
@@ -31,6 +35,15 @@ $1"; }
   if [ -d "$dir/app" ]; then
     add "$(cd "$dir" && grep -rIlPz -e '-----BEGIN [A-Z ]*PRIVATE KEY-----\s*\\?n?[A-Za-z0-9+/=]{40,}|_authToken=[^$\s]' --exclude-dir=node_modules app | sed 's|$| (a private key or a token)|' | head -n 50 || true)"
   fi
+  printf '%s\n' "$found" | sed '/^$/d' | sed "s|^|$prefix|"
+}
+
+# The merged files of the server image, and the worker bundle it carries.
+check_server_dir() {
+  dir="$1"
+  found="$(server_findings "$dir")"
+  add() { found="$found
+$1"; }
   # The worker bundle the server hands to workers is checked as the build checks it.
   bundle="$dir/app/worker-bundle/worker-bundle.tar.gz"
   if [ -f "$bundle" ]; then
@@ -49,6 +62,42 @@ $1"; }
   echo "Nothing private in the server image."
 }
 
+# Every layer of an image saved with `docker save` and unpacked into $1 (either layout: OCI blobs, or
+# <id>/layer.tar), against the same rules. A file removed in a later layer is still published in the earlier
+# one, so the merged files alone do not show what the image gives away. Whiteouts (.wh.*) are left out: they
+# only mark a removal, and what they remove is in a layer below.
+check_layers() {
+  saved="$1"
+  found=""
+  layer_dir="$(mktemp -d)"
+  layers=0
+  for blob in $(find "$saved" -type f | sort); do
+    tar -tf "$blob" >/dev/null 2>&1 || continue
+    layers=$((layers + 1))
+    rm -rf "$layer_dir" && mkdir -p "$layer_dir"
+    tar -xf "$blob" -C "$layer_dir" --exclude='.wh.*' --exclude='*/.wh.*' --no-same-owner 2>/dev/null || true
+    chmod -R u+rwX "$layer_dir" 2>/dev/null || true
+    found="$found
+$(server_findings "$layer_dir" "layer ${blob#"$saved"/}: ")"
+  done
+  rm -rf "$layer_dir"
+  if [ "$layers" -eq 0 ]; then
+    echo "No layers found in $saved." >&2
+    exit 1
+  fi
+  found="$(printf '%s\n' "$found" | sed '/^$/d' | sort -u)"
+  if [ -n "$found" ]; then
+    echo "A layer of the server image holds something that must stay private, or something it must not carry:" >&2
+    echo "$found" >&2
+    exit 1
+  fi
+  echo "Nothing private in any of the server image's $layers layers."
+}
+
+if [ "${1:-}" = "--layers" ]; then
+  check_layers "${2:?usage: check-image-source.sh --layers <dir>}"
+  exit 0
+fi
 if [ "${1:-}" = "--server-dir" ]; then
   check_server_dir "${2:?usage: check-image-source.sh --server-dir <dir>}"
   exit 0
@@ -67,6 +116,9 @@ if [ "${1:-}" = "--server" ]; then
   fi
   docker export "$container" | tar -x -C "$dir" --exclude='./proc' --exclude='./sys' --exclude='./dev'
   check_server_dir "$dir"
+  rm -rf "$dir" && mkdir -p "$dir/saved"
+  docker save "$image" | tar -x -C "$dir/saved"
+  check_layers "$dir/saved"
   exit 0
 fi
 

@@ -6,6 +6,7 @@ import {
   type BaseImageReply,
   type BindInstanceReply,
   type BuildImageReply,
+  type EngineContainerReply,
   type EnsureBaseImageReply,
   Frame,
   FrameReader,
@@ -370,6 +371,78 @@ export function runEngineCommandInContainer(
   signal?: AbortSignal,
 ): Promise<CommandResult> {
   return runInContainer(address, { kind: 'engine-command', ...input }, input.timeoutMs, onOutput, signal);
+}
+
+/**
+ * Has the runner run one command of the new engine in a session container it holds for the worker (protocol 3):
+ * as `runEngineCommandInContainer`, in the container `input.handle` names, which `openEngineContainer` made.
+ */
+export function runEngineExecInContainer(
+  address: string,
+  input: Omit<Extract<RunnerRequest, { kind: 'engine-exec' }>, 'kind'>,
+  onOutput: (text: string, stream: 'stdout' | 'stderr') => void,
+  signal?: AbortSignal,
+): Promise<CommandResult> {
+  return runInContainer(address, { kind: 'engine-exec', ...input }, input.timeoutMs, onOutput, signal);
+}
+
+/** A session container of the runner's: its handle, and a way to end it. */
+export interface EngineContainer {
+  handle: string;
+  /** Settles, with the reason, once the container is gone: closed by `close`, or the runner or the connection ended. */
+  closed: Promise<string>;
+  /** Gives the container up: the runner removes it. */
+  close: () => void;
+}
+
+/**
+ * Has the runner start a container for a session of the new engine (protocol 3) and hold it as long as this
+ * connection stays open. Rejects with the reason when the runner refuses it, or when it cannot be reached.
+ */
+export function openEngineContainer(
+  address: string,
+  input: Omit<Extract<RunnerRequest, { kind: 'engine-container' }>, 'kind'>,
+  signal?: AbortSignal,
+): Promise<EngineContainer> {
+  return new Promise((resolve, reject) => {
+    const socket = connect(connectionOptions(address));
+    // A half-open connection (the runner's host went away) is noticed, and with it the container's end.
+    socket.setKeepAlive(true, 15_000);
+    let opened = false;
+    let settleClosed: (reason: string) => void = () => undefined;
+    const closed = new Promise<string>((done) => {
+      settleClosed = done;
+    });
+    const end = (reason: string) => {
+      signal?.removeEventListener('abort', onAbort);
+      socket.destroy();
+      if (!opened) reject(new Error(reason));
+      settleClosed(reason);
+    };
+    const onAbort = () => end('The container was given up on.');
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const reader = new FrameReader((type, payload) => {
+      if (type === Frame.reply && !opened) {
+        opened = true;
+        const { handle } = JSON.parse(payload.toString('utf8')) as EngineContainerReply;
+        resolve({ handle, closed, close: () => end('The container was closed.') });
+      } else if (type === Frame.error) {
+        const { message } = JSON.parse(payload.toString('utf8')) as { message: string };
+        end(`The runner refused the container: ${message}`);
+      }
+    });
+    socket.on('data', (chunk: Buffer) => {
+      try {
+        reader.push(chunk);
+      } catch (error) {
+        end(`The runner's answer could not be read: ${(error as Error).message}`);
+      }
+    });
+    socket.on('error', (error) => end(`The runner could not be reached: ${error.message}`));
+    socket.on('close', () => end('The runner closed the connection, and the container with it.'));
+    socket.write(requestFrame(address, { kind: 'engine-container', ...input }));
+  });
 }
 
 function runInContainer(

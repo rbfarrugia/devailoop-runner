@@ -30,6 +30,10 @@ import {
   commandListsProblem,
   commandRunArgs,
   cwdProblem,
+  engineContainerRunArgs,
+  engineExecArgs,
+  engineExecKillArgs,
+  execPidFile,
   localLlmCheckArgs,
   localLlmCheckProblem,
   sandboxCheckArgs,
@@ -52,6 +56,7 @@ import {
   type BaseImageReply,
   type BindInstanceReply,
   type BuildImageReply,
+  type EngineContainerReply,
   type EnsureBaseImageReply,
   Frame,
   FrameReader,
@@ -141,6 +146,24 @@ export async function removeLeftoverContainers(docker: Docker, owner: string): P
 
 const firstLine = (text: string) => text.trim().split('\n')[0] ?? '';
 
+/** Why `srt` could not run a command in the Agent's image, from what it wrote: its `apply-seccomp` line if it wrote one. */
+function srtFailureReason(stderr: string, limits: AgentContainerSettings): string {
+  const lines = stderr.trim().split('\n');
+  const said = (lines.find((line) => line.startsWith('apply-seccomp:')) ?? lines[0] ?? '') || 'it wrote nothing';
+  const advice = /nested userns|setgroups/i.test(stderr)
+    ? 'The host refuses the nested user namespace that the sandbox makes inside the container. See docs/install.md, "Ubuntu 26.04 hosts".'
+    : (limits.apparmor === 'unconfined'
+        ? ''
+        : `The Agent's containers run under the AppArmor profile ${limits.apparmor} (DEVAILOOP_AGENT_APPARMOR), which must allow the sandbox's mounts. `) +
+      (limits.seccomp === 'unconfined'
+        ? ''
+        : "If the host cannot use the runner's system-call profile, set DEVAILOOP_AGENT_SECCOMP=unconfined for the runner. ");
+  return `srt, which runs every command of the Agent's sessions in the sandbox, cannot run a command in the Agent's image: ${said}. ${advice}Restart the runner after changing the host.`.replace(
+    /\. {2}/g,
+    '. ',
+  );
+}
+
 /**
  * The runner: the only part of DevAILoop that holds the Docker socket. It does only what a
  * request names, and builds every `docker` command itself, so a caller cannot widen what a
@@ -204,6 +227,10 @@ export function createRunner(options: RunnerOptions): Server {
         .exec(sandboxCheckArgs({ name: containerName('check'), image, owner: options.dataVolume, instance, limits }))
         .then(({ code, stderr }): SandboxCheckReply => {
           if (code === 0) return { available: true };
+          if (code === 6) {
+            log(`the sandbox check of ${image} failed in srt: ${stderr.trim().slice(0, 4000)}`);
+            return { available: false, reason: srtFailureReason(stderr, limits) };
+          }
           const said = firstLine(stderr) || `exit code ${code}`;
           return code === 3 || code === 5
             ? { available: false, reason: `In the Agent's image: ${said}` }
@@ -263,7 +290,7 @@ export function createRunner(options: RunnerOptions): Server {
    * named and labelled it, never in an image of anyone else's choosing.
    */
   async function imageProblem(
-    request: Extract<RunnerRequest, { kind: 'session' | 'command' | 'engine-command' }>,
+    request: Extract<RunnerRequest, { kind: 'session' | 'command' | 'engine-command' | 'engine-container' }>,
   ): Promise<string | null> {
     const { image, project, projectId } = request;
     if (image === undefined || image === null || image === options.image) return null;
@@ -504,6 +531,177 @@ export function createRunner(options: RunnerOptions): Server {
       if (!exited) {
         clearTimeout(timer);
         remove();
+      }
+    };
+    if (socket.destroyed) onClose();
+    else socket.on('close', onClose);
+  }
+
+  // The session containers of the new engine that are alive, by the handle `engine-exec` names them by. A container is
+  // here only while the connection that asked for it is open.
+  const engineContainers = new Map<string, { name: string; project: string; cwd: string; readOnly: boolean }>();
+
+  /**
+   * One session's container of the new engine. The connection is its lease: the reply names the handle, and the
+   * container is removed when the connection closes (the worker went away, or the session ended).
+   */
+  async function serveEngineContainer(
+    socket: Socket,
+    request: Extract<RunnerRequest, { kind: 'engine-container' }>,
+    reader: { onFrame?: (type: number, payload: Buffer) => void },
+  ) {
+    reader.onFrame = () => {};
+    const refuse = (message: string) => socket.end(encodeFrame(Frame.error, JSON.stringify({ message })));
+    if (typeof request.project !== 'string' || !PROJECT_CODE_PATTERN.test(request.project))
+      return refuse('a container must name its Project by its code');
+    const problem =
+      cwdProblem(request.cwd, request.project) ??
+      (typeof request.readOnly === 'boolean' ? null : 'readOnly must be true or false');
+    if (problem) return refuse(problem);
+    let imageRefused: string | null;
+    try {
+      imageRefused = await imageProblem(request);
+    } catch (error) {
+      imageRefused = `the image could not be looked at: ${(error as Error).message}`;
+    }
+    if (imageRefused) return refuse(imageRefused);
+    if (socket.destroyed) return;
+    const image = request.image || options.image;
+    const name = containerName('engine');
+    const handle = randomBytes(16).toString('hex');
+    let gone = false;
+    const remove = () => {
+      if (gone) return;
+      gone = true;
+      engineContainers.delete(handle);
+      void options.docker.exec(['rm', '--force', name]);
+    };
+    // Whatever way the connection ends, the container goes.
+    socket.on('close', () => {
+      if (!gone) log(`${name}: the worker went away, removing the container`);
+      remove();
+    });
+    const child = options.docker.spawn(
+      engineContainerRunArgs({
+        name,
+        project: request.project,
+        image,
+        dataVolume: options.dataVolume,
+        instance,
+        limits,
+        cwd: request.cwd,
+        readOnly: request.readOnly,
+      }),
+      {},
+    );
+    log(`started ${name} in ${request.cwd} (${image})${request.readOnly ? ', read-only' : ''}`);
+    let stderr = '';
+    child.stdout?.resume();
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < 2000) stderr += chunk.toString('utf8');
+    });
+    let ready = false;
+    child.on('error', (error) => {
+      remove();
+      if (!ready) refuse(`docker could not be started: ${error.message}`);
+    });
+    // The container ending on its own (it was removed, or Docker went away) ends the lease.
+    child.on('close', (code) => {
+      log(`${name} ended (${code})`);
+      const wasReady = ready;
+      remove();
+      if (wasReady) socket.end();
+      else refuse(`the container did not start: ${firstLine(stderr) || `docker exited with ${code}`}`);
+    });
+    // `docker exec` needs it running: wait for that, for at most a minute.
+    for (let attempt = 0; attempt < 240 && !gone && !socket.destroyed; attempt++) {
+      const inspected = await options.docker.exec(['container', 'inspect', '--format', '{{.State.Running}}', name]);
+      if (inspected.code === 0 && inspected.stdout.trim() === 'true') {
+        ready = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    if (gone || socket.destroyed) return;
+    if (!ready) {
+      remove();
+      return refuse('the container did not start in time');
+    }
+    engineContainers.set(handle, { name, project: request.project, cwd: request.cwd, readOnly: request.readOnly });
+    socket.write(encodeFrame(Frame.reply, JSON.stringify({ handle } satisfies EngineContainerReply)));
+  }
+
+  /** Runs one command in a session container, streaming the output, until it ends, its time is up or its connection closes. */
+  async function serveEngineExec(
+    socket: Socket,
+    request: Extract<RunnerRequest, { kind: 'engine-exec' }>,
+    reader: { onFrame?: (type: number, payload: Buffer) => void },
+  ) {
+    const early: [number, Buffer][] = [];
+    reader.onFrame = (type, payload) => void early.push([type, payload]);
+    const refuse = (message: string) => socket.end(encodeFrame(Frame.error, JSON.stringify({ message })));
+    const container = typeof request.handle === 'string' ? engineContainers.get(request.handle) : undefined;
+    if (!container) return refuse('there is no such container, or its connection has closed');
+    // The container's key is fixed when it starts: a command for another Project, directory or mode is not its own.
+    if (
+      request.project !== container.project ||
+      request.cwd !== container.cwd ||
+      request.readOnly !== container.readOnly
+    )
+      return refuse("the command's Project, working directory and readOnly must be the container's own");
+    const problem = commandListsProblem(request);
+    if (problem) return refuse(problem);
+    if (socket.destroyed) return;
+    const pidFile = execPidFile(randomBytes(6).toString('hex'));
+    const child = options.docker.spawn(engineExecArgs({ ...request, name: container.name, pidFile }), {});
+    log(`started a command in ${container.name}`);
+    let exited = false;
+    let killed = false;
+    let timedOut = false;
+    // Only this command's process group; the container stays for the session's next command. Asked for before the
+    // group leader has written its pid, the kill finds nothing, so it is asked again until the command has ended.
+    const kill = () => {
+      if (killed) return;
+      killed = true;
+      const again = setInterval(() => {
+        if (exited) return clearInterval(again);
+        void options.docker.exec(engineExecKillArgs(container.name, pidFile));
+      }, 200);
+      again.unref();
+      void options.docker.exec(engineExecKillArgs(container.name, pidFile));
+    };
+    const timer = setTimeout(() => {
+      log(`${container.name}: a command is out of time, killing it`);
+      timedOut = true;
+      kill();
+    }, request.timeoutMs);
+    child.stdin?.end();
+    child.stdout?.on('data', (chunk: Buffer) => socket.write(encodeFrame(Frame.stdout, chunk)));
+    child.stderr?.on('data', (chunk: Buffer) => socket.write(encodeFrame(Frame.stderr, chunk)));
+    child.on('error', (error) => {
+      if (exited) return;
+      exited = true;
+      clearTimeout(timer);
+      refuse(`docker could not be started: ${error.message}`);
+    });
+    child.on('close', (code, signal) => {
+      if (exited) return;
+      exited = true;
+      clearTimeout(timer);
+      // The group's kill shows as an exit code of the shell (9), not as a signal: a command out of time is told as killed.
+      socket.end(
+        encodeFrame(Frame.exit, JSON.stringify(timedOut ? { code: null, signal: 'SIGKILL' } : { code, signal })),
+      );
+    });
+    const onFrame = (type: number) => {
+      if (type === Frame.kill) kill();
+    };
+    for (const [type] of early) onFrame(type);
+    reader.onFrame = onFrame;
+    const onClose = () => {
+      if (!exited) {
+        clearTimeout(timer);
+        kill();
       }
     };
     if (socket.destroyed) onClose();
@@ -795,6 +993,7 @@ export function createRunner(options: RunnerOptions): Server {
         request.kind === 'session' ||
         request.kind === 'command' ||
         request.kind === 'engine-command' ||
+        request.kind === 'engine-container' ||
         request.kind === 'build-image' ||
         request.kind === 'check-local-llm';
       if (makes) {
@@ -813,6 +1012,10 @@ export function createRunner(options: RunnerOptions): Server {
           serveSession(socket, request, state).catch(failed);
         } else if (request.kind === 'command' || request.kind === 'engine-command') {
           serveCommand(socket, request, state).catch(failed);
+        } else if (request.kind === 'engine-container') {
+          serveEngineContainer(socket, request, state).catch(failed);
+        } else if (request.kind === 'engine-exec') {
+          serveEngineExec(socket, request, state).catch(failed);
         } else if (request.kind === 'hello') {
           const reply: HelloReply = {
             protocolVersion: RUNNER_PROTOCOL_VERSION,
