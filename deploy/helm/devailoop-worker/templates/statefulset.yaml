@@ -86,8 +86,18 @@ spec:
           env:
             - name: DEVAILOOP_SERVER_URL
               value: {{ required "serverUrl is required: the server's address" .Values.serverUrl | quote }}
+            {{- if .Values.runner.enabled }}
+            # Sessions run in pods of their own, started by the runner (runner.yaml).
+            - name: DEVAILOOP_RUNNER
+              value: "{{ include "devailoop-worker.runnerName" . }}:7070"
+            {{- with .Values.runner.localLlmHost }}
+            - name: DEVAILOOP_LOCAL_LLM_HOST
+              value: {{ . | quote }}
+            {{- end }}
+            {{- else }}
             - name: DEVAILOOP_RUNNER
               value: "off"
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { builderName, exportBase } from '../src/builder';
-import type { Docker } from '../src/server';
+import type { Docker } from '../src/docker-backend';
 
 const DIGEST = `sha256:${'a'.repeat(64)}`;
 

@@ -3,6 +3,7 @@
  * first, then, for a session, the Claude Code process's input, output and end, each a frame of
  * one type byte, a four-byte length and the payload.
  */
+import type { RunnerUpdateReason } from '@devailoop/runner-shared';
 
 export const Frame = {
   /** Worker to runner, first and once: the request, as JSON. */
@@ -34,7 +35,7 @@ export const Frame = {
  * runner-check.ts) only when it starts sending a request that older runners do not know.
  * Version 1 is every request below, `hello` included.
  */
-export const RUNNER_PROTOCOL_VERSION = 3;
+export const RUNNER_PROTOCOL_VERSION = 4;
 
 export type FrameType = (typeof Frame)[keyof typeof Frame];
 
@@ -164,7 +165,33 @@ export type RunnerRequest =
    * Whether a Local LLM answers a Messages API request from a container started as a session's is
    * (same network path), given as the session would reach it: loopback is already host.docker.internal.
    */
-  | { kind: 'check-local-llm'; host: string; port: number; model: string };
+  | { kind: 'check-local-llm'; host: string; port: number; model: string }
+  /**
+   * Protocol 4. Update the runner to the image `<its own repository>@<digest>`, whose version is `version`:
+   * checks the image's signature, pulls it by digest and has a helper container replace the runner. The
+   * runner takes no new work from the moment it accepts, and answers `swapping` when the helper has started.
+   */
+  | { kind: 'self-update'; version: string; digest: string };
+
+/** How a `self-update` ended. `busy` marks a `refused` whose only reason is a container or build still running. */
+export interface SelfUpdateReply {
+  outcome: 'current' | 'swapping' | 'updates-off' | 'signature-failed' | 'refused' | 'failed';
+  detail: string;
+  busy?: boolean;
+}
+
+/** What the swap helper reported once, as the next `hello` tells it: the runner is now this version, or the swap failed. */
+export interface LastUpdate {
+  outcome: 'updated' | 'failed' | 'refused';
+  detail: string;
+  /** Why a `refused` update was refused (a Compose install's update helper). */
+  reason?: RunnerUpdateReason;
+  /** When the helper finished (ISO time); only the Compose update helper tells it. */
+  at?: string;
+  /** The release the result is for (the digest of the image the helper started from); absent from older helpers. */
+  digest?: string;
+  version?: string;
+}
 
 /** The runner's answer to `engine-container`: the handle `engine-exec` names the container by. */
 export interface EngineContainerReply {
@@ -214,6 +241,14 @@ export type BuildImageReply =
 export interface HelloReply {
   protocolVersion: number;
   runnerVersion: string;
+  /** Protocol 4: whether the runner may update itself (`DEVAILOOP_RUNNER_UPDATES` is not `off`). Absent from an older runner. */
+  updates?: 'on' | 'off';
+  /** Which platform the runner runs sessions on (`docker`, `kubernetes`). Absent from a runner that has only Docker. The worker need not act on it, so the protocol version stays. */
+  backend?: 'docker' | 'kubernetes';
+  /** Protocol 4: the result of the last swap, told once, by the runner that started after it. */
+  lastUpdate?: LastUpdate;
+  /** An update helper is still working: the runner that answers is not the final verdict yet. */
+  swapping?: boolean;
 }
 
 /** Whether the runner took the instance, or why it will not serve it. */

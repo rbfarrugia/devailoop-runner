@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { findDataVolume } from '../src/data-volume';
-import type { Docker } from '../src/server';
+import type { Docker } from '../src/docker-backend';
 
 type Answer = { code: number; stdout?: string; stderr?: string };
 

@@ -1,0 +1,214 @@
+{{- if .Values.runner.enabled }}
+{{- $r := .Values.runner }}
+{{- $host := include "devailoop-worker.runnerRegistry" . }}
+# The runner's own identity: the only ServiceAccount with a token. Its Role is limited to this namespace.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "devailoop-worker.runnerName" . }}
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "devailoop-worker.runnerName" . }}
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+rules:
+  # Session, command and check pods, and the Secrets that carry a session's environment variables.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "get", "list", "delete"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "get", "list", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/attach", "pods/exec"]
+    verbs: ["create", "get"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "devailoop-worker.runnerName" . }}
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "devailoop-worker.runnerName" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "devailoop-worker.runnerName" . }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "devailoop-worker.runnerName" . }}
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "devailoop-worker.runnerSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: runner
+      port: 7070
+      targetPort: runner
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "devailoop-worker.runnerName" . }}
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  # Two runners at once would delete each other's session pods as leftovers.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "devailoop-worker.runnerSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "devailoop-worker.runnerSelectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        {{- if not $r.registry.existingSecret }}
+        checksum/secret: {{ include (print $.Template.BasePath "/runner-secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "devailoop-worker.runnerName" . }}
+      # The one pod that has a token: it talks to the Kubernetes API.
+      automountServiceAccountToken: true
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: runner
+          image: {{ include "devailoop-worker.runnerImage" . | quote }}
+          imagePullPolicy: {{ $r.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: runner
+              containerPort: 7070
+          readinessProbe:
+            tcpSocket:
+              port: runner
+          env:
+            - name: DEVAILOOP_RUNNER_BACKEND
+              value: kubernetes
+            - name: DEVAILOOP_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: DEVAILOOP_DATA_CLAIM
+              value: {{ include "devailoop-worker.dataClaim" . | quote }}
+            {{- if not (include "devailoop-worker.sharedClaim" .) }}
+            # The claim is ReadWriteOnce: session pods must run on the worker's node, which this pod is
+            # placed on by its affinity.
+            - name: DEVAILOOP_WORKER_NODE
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- end }}
+            - name: DEVAILOOP_REGISTRY
+              value: {{ $host | quote }}
+            - name: DEVAILOOP_REGISTRY_PATH
+              value: {{ $r.registry.path | quote }}
+            - name: DEVAILOOP_REGISTRY_INSECURE
+              value: {{ $r.registry.insecure | quote }}
+            {{- with $r.registry.pullSecret }}
+            - name: DEVAILOOP_PULL_SECRET
+              value: {{ . | quote }}
+            {{- end }}
+            - name: DEVAILOOP_BUILDKIT_ADDRESS
+              value: "tcp://{{ include "devailoop-worker.buildkitName" . }}:1234"
+            - name: DOCKER_CONFIG
+              value: /docker-config
+            - name: DEVAILOOP_AGENT_MEMORY
+              value: "{{ $r.agent.memoryGi }}g"
+            {{- with $r.agent.cpus }}
+            - name: DEVAILOOP_AGENT_CPUS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $r.agent.seccomp }}
+            - name: DEVAILOOP_AGENT_SECCOMP
+              value: {{ . | quote }}
+            {{- end }}
+            - name: DEVAILOOP_AGENT_SECCOMP_PROFILE
+              value: {{ .Values.seccomp.localhostProfile | quote }}
+            {{- with $r.agent.apparmor }}
+            - name: DEVAILOOP_AGENT_APPARMOR
+              value: {{ . | quote }}
+            {{- end }}
+            # A Kubernetes runner is updated with the release (helm upgrade), never by itself.
+            - name: DEVAILOOP_RUNNER_UPDATES
+              value: "off"
+            {{- with $r.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          envFrom:
+            - secretRef:
+                name: {{ include "devailoop-worker.runnerSecretName" . }}
+                optional: true
+          resources:
+            {{- toYaml $r.resources | nindent 12 }}
+          volumeMounts:
+            - name: docker-config
+              mountPath: /docker-config
+              readOnly: true
+      volumes:
+        - name: docker-config
+          secret:
+            secretName: {{ include "devailoop-worker.runnerSecretName" . }}
+            optional: true
+            items:
+              - key: config.json
+                path: config.json
+      {{- if not (include "devailoop-worker.sharedClaim" .) }}
+      affinity:
+        # The worker's claim is ReadWriteOnce: next to the worker, so that session pods (on this node) can mount it.
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  {{- include "devailoop-worker.selectorLabels" . | nindent 18 }}
+      {{- else }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

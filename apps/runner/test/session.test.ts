@@ -7,7 +7,7 @@ import {
   checkLocalLlmInContainer,
   checkSandboxInContainer,
 } from '../src/client';
-import { type Docker, createRunner, removeLeftoverContainers } from '../src/server';
+import { type Docker, createRunner, removeLeftoverContainers } from '../src/docker-backend';
 
 /** Stands in for Claude Code in its container: echoes each line of stdin in capitals, then exits 7. */
 const ECHO = `

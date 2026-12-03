@@ -1,0 +1,9 @@
+serverUrl: https://devailoop.example.com
+image:
+  repository: registry.example.com/devailoop-worker
+  tag: "1"
+secrets:
+  enrolmentToken: dale_example
+  anthropicApiKey: sk-ant-example
+  bitbucketEmail: worker@example.com
+  bitbucketApiToken: ATATT-example

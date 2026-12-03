@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { AgentContainerSettings } from './docker-args';
 import { baseImageId } from './images';
-import type { Docker } from './server';
+import type { Docker } from './docker-cli';
 
 const run = promisify(execFile);
 

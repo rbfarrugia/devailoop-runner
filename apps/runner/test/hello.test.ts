@@ -2,7 +2,7 @@ import { type AddressInfo, type Server, createServer } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { helloInContainer } from '../src/client';
 import { Frame, RUNNER_PROTOCOL_VERSION, encodeFrame } from '../src/protocol';
-import { type Docker, createRunner } from '../src/server';
+import { type Docker, createRunner } from '../src/docker-backend';
 
 let server: Server | undefined;
 afterEach(() => {
@@ -40,6 +40,8 @@ describe('hello', () => {
     expect(await helloInContainer(address)).toEqual({
       protocolVersion: RUNNER_PROTOCOL_VERSION,
       runnerVersion: '0.2.0',
+      updates: 'off',
+      backend: 'docker',
     });
   });
 

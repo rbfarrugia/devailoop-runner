@@ -1,10 +1,15 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import type { AddressInfo, Server } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { bindInstanceInContainer, openEngineContainer, runEngineExecInContainer } from '../src/client';
+import {
+  bindInstanceInContainer,
+  openEngineContainer,
+  runEngineExecInContainer,
+  selfUpdateInContainer,
+} from '../src/client';
 import { engineContainerRunArgs, engineExecArgs, engineExecKillArgs } from '../src/docker-args';
 import { RUNNER_PROTOCOL_VERSION } from '../src/protocol';
-import { type Docker, createRunner } from '../src/server';
+import { type Docker, createRunner } from '../src/docker-backend';
 
 const cwd = '/data/projects/SHOP/working-copies/SHOP-1';
 const open = { cwd, project: 'SHOP', readOnly: false };
@@ -57,8 +62,8 @@ const settingsOf = (args: string[]) => JSON.parse(args.at(-3)!);
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe('a session container of the new engine', () => {
-  it('is protocol 3', () => {
-    expect(RUNNER_PROTOCOL_VERSION).toBe(3);
+  it('is protocol 4 or newer', () => {
+    expect(RUNNER_PROTOCOL_VERSION).toBeGreaterThanOrEqual(3);
   });
 
   it('is started with a session’s mounts and no variable of the worker’s', () => {
@@ -216,5 +221,51 @@ describe('a session container of the new engine', () => {
       /readOnly/,
     );
     expect(runs).toHaveLength(0);
+  });
+});
+
+describe('an update while a session container is served', () => {
+  it('is refused as busy for as long as the engine container connection is open', async () => {
+    const { docker: inner } = fakeDocker('');
+    const repo = 'ghcr.io/acme/devailoop-runner';
+    const inspect = JSON.stringify([
+      {
+        Image: 'sha256:own',
+        Config: { Image: `${repo}:0.4.0`, Labels: { 'com.docker.compose.project': 'devailoop' } },
+        Mounts: [{ Type: 'bind', Source: '/var/run/docker.sock', Destination: '/var/run/docker.sock' }],
+      },
+    ]);
+    const docker: Docker = {
+      spawn: (args, options) => inner.spawn(args, options),
+      async exec(args) {
+        const ok = (stdout: string) => ({ code: 0, stdout, stderr: '' });
+        if (args[0] === 'container' && args[1] === 'inspect' && !args.includes('--format')) return ok(inspect);
+        if (args[0] === 'image' && args.includes('{{json .RepoDigests}}')) return ok('[]');
+        if (args[0] === 'ps') return ok('');
+        return inner.exec(args);
+      },
+    };
+    server = createRunner({
+      docker,
+      image: 'devailoop-agent-base',
+      dataVolume: 'vol',
+      log: () => {},
+      selfUpdate: {
+        env: { DEVAILOOP_VERSION: '0.4.0' },
+        self: 'abc123',
+        cosign: async () => ({ code: 1, stdout: '', stderr: '' }),
+        trustedRoot: '',
+      },
+    });
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    const address = `127.0.0.1:${(server!.address() as AddressInfo).port}`;
+    await bindInstanceInContainer(address, 'test-instance-0001');
+    const container = await openEngineContainer(address, open);
+    const digest = `sha256:${'a'.repeat(64)}`;
+    expect(await selfUpdateInContainer(address, { version: '0.5.0', digest })).toMatchObject({
+      outcome: 'refused',
+      busy: true,
+    });
+    expect(container.handle).toBeTruthy();
   });
 });

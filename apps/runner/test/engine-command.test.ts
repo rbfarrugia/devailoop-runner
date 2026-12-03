@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { bindInstanceInContainer, runEngineCommandInContainer } from '../src/client';
 import { commandListsProblem, commandRunArgs, commandSandboxSettings } from '../src/docker-args';
 import { RUNNER_PROTOCOL_VERSION } from '../src/protocol';
-import { type Docker, createRunner } from '../src/server';
+import { type Docker, createRunner } from '../src/docker-backend';
 
 const input = {
   cwd: '/data/projects/SHOP/working-copies/SHOP-1',

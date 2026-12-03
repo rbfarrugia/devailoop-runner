@@ -14,6 +14,7 @@ import {
   type LocalLlmCheckReply,
   type PruneImagesReply,
   type RunnerRequest,
+  type SelfUpdateReply,
   type SandboxCheckReply,
   connectionOptions,
   encodeFrame,
@@ -24,8 +25,10 @@ export type {
   EnsureBaseImageReply,
   HelloReply,
   LocalLlmCheckReply,
+  LastUpdate,
   PruneImagesReply,
   SandboxCheckReply,
+  SelfUpdateReply,
 } from './protocol';
 export { RUNNER_PROTOCOL_VERSION, contextLengthFromPs } from './protocol';
 export { SANDBOX_TMPDIR } from './docker-args';
@@ -188,11 +191,33 @@ export async function helloInContainer(address: string): Promise<RunnerHello> {
   try {
     const reply = await ask<Partial<HelloReply>>(address, { kind: 'hello' }, 15_000);
     if (typeof reply.protocolVersion !== 'number') return { unsupported: true };
-    return { protocolVersion: reply.protocolVersion, runnerVersion: String(reply.runnerVersion ?? 'unknown') };
+    return {
+      protocolVersion: reply.protocolVersion,
+      runnerVersion: String(reply.runnerVersion ?? 'unknown'),
+      ...(reply.updates === undefined ? {} : { updates: reply.updates }),
+      ...(reply.backend === 'docker' || reply.backend === 'kubernetes' ? { backend: reply.backend } : {}),
+      ...(reply.lastUpdate === undefined ? {} : { lastUpdate: reply.lastUpdate }),
+      ...(reply.swapping ? { swapping: true } : {}),
+    };
   } catch (error) {
     if (error instanceof RunnerUnreachable) return { unreachable: true, reason: error.message };
     if ((error as Error).message.includes('the runner does not do that')) return { unsupported: true };
     return { unreachable: true, reason: (error as Error).message };
+  }
+}
+
+/**
+ * Asks the runner (protocol 4) to update itself to `<its repository>@<digest>`. The answer can take as long as
+ * a pull; an error, or no answer, comes back as `failed` with the reason, since the runner may be mid-swap.
+ */
+export async function selfUpdateInContainer(
+  address: string,
+  target: { version: string; digest: string },
+): Promise<SelfUpdateReply> {
+  try {
+    return await ask<SelfUpdateReply>(address, { kind: 'self-update', ...target }, 15 * 60_000);
+  } catch (error) {
+    return { outcome: 'failed', detail: (error as Error).message };
   }
 }
 

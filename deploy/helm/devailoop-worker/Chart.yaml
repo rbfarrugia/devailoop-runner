@@ -1,8 +1,8 @@
 apiVersion: v2
 name: devailoop-worker
-description: A DevAILoop worker that runs the Agent's sessions in its own pod (DEVAILOOP_RUNNER=off). One release is one worker.
+description: A DevAILoop worker that runs the Agent's sessions in its own pod (DEVAILOOP_RUNNER=off), or with runner.enabled in pods of their own. One release is one worker.
 type: application
-version: 0.2.0
+version: 0.3.0
 # The worker's code follows the server, so there is no appVersion to keep: the image holds only the entrypoint.
 kubeVersion: ">=1.33.0-0"
 keywords:

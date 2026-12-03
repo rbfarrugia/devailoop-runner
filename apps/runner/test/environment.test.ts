@@ -1,17 +1,17 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import type { AddressInfo, Server } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ContainerProcess, bindInstanceInContainer, buildImageInContainer } from '../src/client';
-import { type Docker, type RunnerOptions, createRunner } from '../src/server';
+import { type Docker, type RunnerOptions, createRunner } from '../src/docker-backend';
 
 const DOCKERFILE = 'FROM devailoop-agent-base\nUSER root\nRUN apt-get install -y unzip\nUSER agent\n';
 
 /** Stands in for `docker build`: says what it read on stdin, then exits with the given code. */
-const builder = (code: number) => `
+const builder = (code: number, hang = false) => `
 let input = '';
 process.stdin.on('data', (d) => (input += d));
-process.stdin.on('end', () => { process.stdout.write('#1 building ' + input.split('\\n').length + ' lines\\n'); process.stderr.write('#2 DONE\\n'); process.exit(${code}); });
+process.stdin.on('end', () => { process.stdout.write('#1 building ' + input.split('\\n').length + ' lines\\n'); process.stderr.write('#2 DONE\\n'); ${hang ? 'setInterval(() => {}, 1000)' : `process.exit(${code})`}; });
 `;
 /** Stands in for Claude Code in its container: echoes stdin in capitals. */
 const ECHO = `process.stdin.on('data', (d) => process.stdout.write(String(d).toUpperCase())); process.stdin.on('end', () => process.exit(0));`;
@@ -19,12 +19,17 @@ const ECHO = `process.stdin.on('data', (d) => process.stdout.write(String(d).toU
 type Answer = { code: number; stdout?: string; stderr?: string };
 
 /** Docker as the runner sees it: scripts in place of `build` and `run`, and answers to everything else. */
-function fakeDocker(input: { buildCode?: number; answer?: (args: string[]) => Answer | undefined } = {}) {
+function fakeDocker(
+  input: { buildCode?: number; hangFirstBuild?: boolean; answer?: (args: string[]) => Answer | undefined } = {},
+) {
   const spawned: { args: string[]; stdin: string; child: ChildProcess }[] = [];
   const execs: string[][] = [];
   const docker: Docker = {
     spawn(args) {
-      const script = args[0] === 'buildx' && args[1] === 'build' ? builder(input.buildCode ?? 0) : ECHO;
+      const script =
+        args[0] === 'buildx' && args[1] === 'build'
+          ? builder(input.buildCode ?? 0, input.hangFirstBuild === true && !spawned.some((s) => s.args[0] === 'buildx'))
+          : ECHO;
       const child = spawn(process.execPath, ['-e', script], { stdio: ['pipe', 'pipe', 'pipe'] });
       const entry = { args, stdin: '', child };
       // What the runner writes to the process, as the test wants to see it.
@@ -77,9 +82,33 @@ async function listen(docker: Docker): Promise<string> {
   return address;
 }
 
+const exited = (child: ChildProcess) =>
+  child.exitCode !== null || child.signalCode !== null
+    ? Promise.resolve()
+    : new Promise((resolve) => child.once('exit', resolve));
+
 const isSandboxCheck = (args: string[]) => args[0] === 'run' && args.includes('--entrypoint');
 
 describe("building a Project's Environment", () => {
+  it('stops the build, removes the candidate and lets the next build go on when the worker goes away', async () => {
+    const { docker, spawned, execs } = fakeDocker({ hangFirstBuild: true });
+    const address = await listen(docker);
+    const abort = new AbortController();
+    const first = buildImageInContainer(
+      address,
+      { projectId: 7, dockerfile: DOCKERFILE },
+      (text) => text.includes('#1 building') && abort.abort(),
+      abort.signal,
+    );
+    expect((await first).built).toBe(false);
+    await exited(spawned[0]!.child);
+    const candidate = spawned[0]!.args[spawned[0]!.args.indexOf('--tag') + 1]!;
+    await vi.waitFor(() => expect(execs).toContainEqual(['image', 'rm', candidate]));
+
+    const second = await buildImageInContainer(address, { projectId: 7, dockerfile: DOCKERFILE }, () => {});
+    expect(second.built).toBe(true);
+  });
+
   it('builds from the Dockerfile on stdin with no build context, checks the sandbox, then tags it for the Project', async () => {
     const { docker, spawned, execs } = fakeDocker();
     let log = '';

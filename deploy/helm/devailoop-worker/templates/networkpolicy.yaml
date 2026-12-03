@@ -1,0 +1,152 @@
+{{- if and .Values.runner.enabled .Values.runner.networkPolicy.enabled }}
+{{- $n := .Values.runner.networkPolicy }}
+# What may talk to what (docs/kubernetes-worker.md, "Network policies"). They are enforced only by a network
+# plugin that supports NetworkPolicy (Calico, Cilium, ...). Egress rules that name no port open every port.
+#
+# The worker takes no connections: not the runner's, and not a session pod's.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "devailoop-worker.fullname" . }}
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "devailoop-worker.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress: []
+---
+# Only the worker reaches the runner. The runner reaches DNS, BuildKit, and the registry, Docker Hub, npm and the
+# Kubernetes API (HTTPS, and what runner.networkPolicy.runnerPorts adds).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "devailoop-worker.runnerName" . }}
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "devailoop-worker.runnerSelectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "devailoop-worker.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 7070
+  egress:
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "devailoop-worker.buildkitSelectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 1234
+    - ports:
+        {{- range $n.runnerPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+---
+# Only the runner reaches BuildKit. BuildKit reaches DNS and the registries its FROM lines and its pushes name.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "devailoop-worker.buildkitName" . }}
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "devailoop-worker.buildkitSelectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "devailoop-worker.runnerSelectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 1234
+  egress:
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- range $n.privateCidrs }}
+              - {{ . }}
+              {{- end }}
+        {{- range $n.buildkitEgressCidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        {{- range $n.runnerPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+---
+# A session pod (the runner's, labelled devailoop.session and the claim's name as its owner) takes no connection, and
+# reaches neither the runner, the worker, BuildKit, the Kubernetes API nor anything else inside the cluster or on a private
+# network: only DNS, and the public internet, where the sandbox's own allow-list (docs/agent-security.md) decides.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "devailoop-worker.fullname" . }}-sessions
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      devailoop.session: "1"
+      devailoop.owner: {{ include "devailoop-worker.dataClaim" . | quote }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- range (concat $n.privateCidrs $n.sessionExceptCidrs) }}
+              - {{ . }}
+              {{- end }}
+        {{- range $n.sessionEgressCidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+{{- end }}

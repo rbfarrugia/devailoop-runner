@@ -6,7 +6,7 @@ RUN apt-get update \
  && useradd --uid 1001 --create-home --shell /bin/bash agent \
  && mkdir /data && chown agent:agent /data
 COPY --chmod=755 <<'EOF' /usr/local/bin/devailoop-entrypoint.mjs
-// The worker's entrypoint, built into the image that docker-compose.worker.yml builds on the
+// The worker's entrypoint, built into the image that deploy/worker/compose.yaml builds on the
 // customer's PC (the compose file carries a copy of this file; a test keeps them equal). It enrols
 // the worker if need be, fetches the worker bundle from the server, installs the Agent SDK from
 // npm at the version the bundle's manifest names, and runs the bundle. Nothing here is secret.

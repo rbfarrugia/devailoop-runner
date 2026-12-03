@@ -65,7 +65,7 @@ ARG TARGETARCH
 # python3-minimal because the Agent reaches for \`python3 -\` to script edits; a Project that
 # needs pip, venv or the full standard library adds them in its Environment.
 RUN apt-get update \\
- && apt-get install -y --no-install-recommends git bubblewrap socat ripgrep ca-certificates procps curl python3-minimal \\
+ && apt-get install -y --no-install-recommends git bubblewrap socat ripgrep ca-certificates procps curl python3-minimal tini \\
  && rm -rf /var/lib/apt/lists/* \\
  && npm install -g pnpm@10.33.2 @anthropic-ai/sandbox-runtime@0.0.82
 # The same uid as the worker's agent user, so both can work on the files in /data. The runner

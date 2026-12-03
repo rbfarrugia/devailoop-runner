@@ -2,7 +2,7 @@ import type { AddressInfo, Server } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { baseImageIdInContainer, pruneImagesInContainer } from '../src/client';
 import { removeLeftoverCandidates } from '../src/images';
-import { type Docker, createRunner, removeLeftoverContainers } from '../src/server';
+import { type Docker, createRunner, removeLeftoverContainers } from '../src/docker-backend';
 
 const OWNER = 'devailoop_worker-data';
 const tag = (n: number) => String(n).padStart(12, 'a');

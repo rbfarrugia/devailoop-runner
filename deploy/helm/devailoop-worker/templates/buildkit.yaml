@@ -1,0 +1,82 @@
+{{- if .Values.runner.enabled }}
+{{- $b := .Values.runner.buildkit }}
+# Rootless BuildKit for the runner (docs/kubernetes-worker.md, "Images on Kubernetes"): the runner drives it with
+# buildctl. Only the runner reaches it (NetworkPolicy), and it has no ServiceAccount token.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "devailoop-worker.buildkitName" . }}
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "devailoop-worker.buildkitSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "devailoop-worker.buildkitSelectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      containers:
+        - name: buildkitd
+          image: {{ $b.image | quote }}
+          args: ["--addr", "tcp://0.0.0.0:1234", "--oci-worker-no-process-sandbox"]
+          ports:
+            - containerPort: 1234
+          readinessProbe:
+            exec:
+              command: ["buildctl", "--addr", "tcp://127.0.0.1:1234", "debug", "workers"]
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            # Rootless BuildKit makes its own namespaces and mounts, which the runtime's profiles refuse.
+            seccompProfile:
+              type: Unconfined
+            appArmorProfile:
+              type: Unconfined
+          # The limits every build runs under: the counterpart of DEVAILOOP_AGENT_MEMORY / _CPUS. Kubernetes has
+          # no process limit for a pod: the kubelet's podPidsLimit has to be set.
+          resources:
+            {{- toYaml $b.resources | nindent 12 }}
+          volumeMounts:
+            - name: state
+              mountPath: /home/user/.local/share/buildkit
+      volumes:
+        - name: state
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "devailoop-worker.buildkitName" . }}
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "devailoop-worker.buildkitSelectorLabels" . | nindent 4 }}
+  ports:
+    - port: 1234
+{{- end }}

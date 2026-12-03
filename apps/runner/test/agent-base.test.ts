@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import type { AddressInfo, Server } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { type AddressInfo, type Server, connect } from 'node:net';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AGENT_BASE_CONTEXT,
   RECIPE_LABEL,
@@ -10,7 +10,8 @@ import {
 } from '../src/agent-base';
 import { ensureBaseImageInContainer } from '../src/client';
 import { removeLeftoverBaseCandidates } from '../src/images';
-import { type Docker, createRunner } from '../src/server';
+import { Frame, encodeFrame } from '../src/protocol';
+import { type Docker, createRunner } from '../src/docker-backend';
 
 const X64 = `sha512-${'A'.repeat(86)}==`;
 const ARM64 = `sha512-${'B'.repeat(86)}==`;
@@ -95,20 +96,26 @@ describe('the generated agent-base Dockerfile', () => {
 });
 
 /** Stands in for `docker buildx build`: says what it read on stdin, then exits with the given code. */
-const builder = (code: number) => `
+const builder = (code: number, hang = false) => `
 let input = '';
 process.stdin.on('data', (d) => (input += d));
-process.stdin.on('end', () => { process.stdout.write('#1 building ' + input.split('\\n').length + ' lines\\n'); process.exit(${code}); });
+process.stdin.on('end', () => { process.stdout.write('#1 building ' + input.split('\\n').length + ' lines\\n'); ${hang ? 'setInterval(() => {}, 1000)' : `process.exit(${code})`}; });
 `;
 
 type Answer = { code: number; stdout?: string; stderr?: string };
 
-function fakeDocker(input: { buildCode?: number; answer?: (args: string[]) => Answer | undefined } = {}) {
+function fakeDocker(
+  input: { buildCode?: number; hangFirstBuild?: boolean; answer?: (args: string[]) => Answer | undefined } = {},
+) {
   const spawned: { args: string[]; child: ChildProcess }[] = [];
   const execs: string[][] = [];
   const docker: Docker = {
     spawn(args) {
-      const child = spawn(process.execPath, ['-e', builder(input.buildCode ?? 0)], { stdio: ['pipe', 'pipe', 'pipe'] });
+      const child = spawn(
+        process.execPath,
+        ['-e', builder(input.buildCode ?? 0, input.hangFirstBuild === true && spawned.length === 0)],
+        { stdio: ['pipe', 'pipe', 'pipe'] },
+      );
       spawned.push({ args, child });
       return child;
     },
@@ -141,6 +148,28 @@ const isSandboxCheck = (args: string[]) => args[0] === 'run' && args.includes('-
 const isLabelRead = (args: string[]) => args[0] === 'image' && args[1] === 'inspect' && args[3]?.includes(RECIPE_LABEL);
 
 describe('the runner ensuring devailoop-agent-base', () => {
+  it('stops the build, removes the candidate and lets the next request go on when the worker goes away', async () => {
+    const { docker, spawned, execs } = fakeDocker({
+      hangFirstBuild: true,
+      answer: (args) => (isLabelRead(args) ? { code: 0, stdout: 'an-older-recipe\n' } : undefined),
+    });
+    const address = await listen(docker);
+    const [host, port] = address.split(':');
+    const socket = connect(Number(port), host);
+    // The worker goes away as soon as the build has said it is under way.
+    socket.on('data', (chunk) => String(chunk).includes('#1 building') && socket.destroy());
+    socket.write(encodeFrame(Frame.request, JSON.stringify({ kind: 'ensure-base-image', ...VALID })));
+    await vi.waitFor(() => expect(spawned).toHaveLength(1));
+    const build = spawned[0]!.child;
+    await new Promise((resolve) =>
+      build.exitCode !== null || build.signalCode !== null ? resolve(0) : build.once('exit', resolve),
+    );
+    const candidate = spawned[0]!.args[spawned[0]!.args.indexOf('--tag') + 1]!;
+    await vi.waitFor(() => expect(execs).toContainEqual(['image', 'rm', candidate]));
+
+    expect(await ensureBaseImageInContainer(address, VALID, () => {})).toMatchObject({ built: true });
+  });
+
   it('builds a candidate from its own recipe, checks the sandbox in it, then tags it and removes the old base', async () => {
     let tagged = false;
     const { docker, spawned, execs } = fakeDocker({

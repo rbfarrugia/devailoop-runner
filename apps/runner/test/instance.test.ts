@@ -1,7 +1,7 @@
 import type { AddressInfo, Server } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { bindInstanceInContainer, buildImageInContainer } from '../src/client';
-import { type Docker, createRunner } from '../src/server';
+import { type Docker, createRunner } from '../src/docker-backend';
 
 const MINE = 'aaaaaaaa-1111-2222-3333-444444444444';
 const OTHER = 'bbbbbbbb-1111-2222-3333-444444444444';

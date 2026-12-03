@@ -3,7 +3,7 @@ import type { AddressInfo, Server } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { bindInstanceInContainer, runCommandInContainer } from '../src/client';
 import { commandListsProblem, commandRunArgs, commandSandboxSettings } from '../src/docker-args';
-import { type Docker, createRunner } from '../src/server';
+import { type Docker, createRunner } from '../src/docker-backend';
 
 const input = {
   cwd: '/data/projects/SHOP/working-copies/SHOP-1',

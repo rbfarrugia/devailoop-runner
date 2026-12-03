@@ -15,9 +15,12 @@ describe('the bundled runner', () => {
     const dir = mkdtempSync(join(tmpdir(), 'devailoop-runner-bundle-'));
     dirs.push(dir);
     await bundle({ outDir: dir });
-    expect(readdirSync(join(dir, 'dist'))).toEqual(['main.js']);
+    // The entries, and the chunks they share.
+    const dist = readdirSync(join(dir, 'dist'));
+    expect(dist).toEqual(expect.arrayContaining(['compose-update.js', 'main.js', 'swap.js']));
+    expect(dist.filter((name) => !/^(compose-update|main|swap)\.js$|^chunk-.+\.js$/.test(name))).toEqual([]);
     expect(readFileSync(join(dir, 'dist/main.js'), 'utf8')).not.toContain('sourceMappingURL');
-    expect(readdirSync(dir).sort()).toEqual(['agent-base', 'dist', 'package.json', 'seccomp']);
+    expect(readdirSync(dir).sort()).toEqual(['agent-base', 'dist', 'package.json', 'seccomp', 'sigstore']);
     expect(readdirSync(join(dir, 'seccomp'))).toEqual(['agent.json']);
   }, 60_000);
 });

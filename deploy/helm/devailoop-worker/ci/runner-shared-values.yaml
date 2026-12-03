@@ -1,0 +1,17 @@
+serverUrl: https://devailoop.example.com
+image:
+  repository: registry.example.com/devailoop-worker
+  tag: "1"
+secrets:
+  enrolmentToken: dale_example
+  anthropicApiKey: sk-ant-example
+persistence:
+  accessModes:
+    - ReadWriteMany
+runner:
+  enabled: true
+  registry:
+    host: registry.example.com
+    existingSecret: my-registry-login
+  networkPolicy:
+    enabled: false

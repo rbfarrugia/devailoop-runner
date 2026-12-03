@@ -2,7 +2,7 @@
 
 The runner of DevAILoop: the one service of a worker PC that is given the Docker socket. The socket is root-equivalent on the PC, so the runner never downloads code at run time, and its source is published here for you to audit. Everything else from DevAILoop stays private.
 
-The image is built from exactly this source (`apps/runner/Dockerfile`) and published as `ghcr.io/<owner>/devailoop-runner:<version>`, the only public DevAILoop image. Each release of this repository is a tag `v<version>`, the version of the image. Your `docker-compose.worker.yml` pins the runner by that version; to update, change the pin.
+The image is built from exactly this source (`apps/runner/Dockerfile`) and published as `ghcr.io/<owner>/devailoop-runner:<version>`, the only public DevAILoop image. Each release of this repository is a tag `v<version>`, the version of the image. Your `deploy/worker/compose.yaml` pins the runner by that version; to update, change the pin.
 
 | Path | What it is |
 | --- | --- |

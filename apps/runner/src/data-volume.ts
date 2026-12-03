@@ -1,5 +1,5 @@
 import { DATA_DIR } from './docker-args';
-import type { Docker } from './server';
+import type { Docker } from './docker-cli';
 
 /** The labels Docker Compose puts on what it creates. */
 const PROJECT_LABEL = 'com.docker.compose.project';

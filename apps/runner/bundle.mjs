@@ -3,9 +3,10 @@
 //
 //   node apps/runner/bundle.mjs <outDir>
 //
-// Writes <outDir>/dist/main.js, and beside it what the runner reads at run time:
+// Writes <outDir>/dist/main.js, dist/swap.js (the helper that replaces the runner) and dist/compose-update.js (its helper on a compose.yaml install), and beside it what the runner reads at run time:
 //   seccomp/agent.json  src/docker-args.ts (SECCOMP_PROFILE)
 //   agent-base/         src/agent-base.ts (the files the base image's Dockerfile copies in)
+//   sigstore/           src/self-update.ts (the trusted root the signature check falls back to offline)
 // This file, and the Dockerfile, run both in the DevAILoop repository and in the public runner
 // repository (docs/ci-cd.md), so they use paths relative to apps/runner only.
 import { build } from 'esbuild';
@@ -20,9 +21,13 @@ const root = resolve(here, '../..');
 export async function bundle({ outDir }) {
   await build({
     absWorkingDir: root,
-    entryPoints: { main: 'apps/runner/src/main.ts' },
+    entryPoints: {
+      main: 'apps/runner/src/main.ts',
+      swap: 'apps/runner/src/swap.ts',
+      'compose-update': 'apps/runner/src/compose-update.ts',
+    },
     bundle: true,
-    splitting: true,
+    splitting: false,
     platform: 'node',
     target: 'node24',
     format: 'esm',
@@ -39,6 +44,7 @@ export async function bundle({ outDir }) {
   mkdirSync(resolve(outDir, 'seccomp'), { recursive: true });
   cpSync(resolve(here, 'seccomp/agent.json'), resolve(outDir, 'seccomp/agent.json'));
   cpSync(resolve(here, 'agent-base'), resolve(outDir, 'agent-base'), { recursive: true });
+  cpSync(resolve(here, 'sigstore'), resolve(outDir, 'sigstore'), { recursive: true });
   writeFileSync(resolve(outDir, 'package.json'), '{"type":"module"}\n');
 }
 

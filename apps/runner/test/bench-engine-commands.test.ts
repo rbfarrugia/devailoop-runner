@@ -6,7 +6,7 @@ import {
   runEngineCommandInContainer,
   runEngineExecInContainer,
 } from '../src/client';
-import { createRunner, realDocker } from '../src/server';
+import { createRunner, realDocker } from '../src/docker-backend';
 
 // Opt-in: `DEVAILOOP_BENCH_RUNNER=1`, on a host with Docker, the image and a data volume that holds the working copy.
 // DEVAILOOP_BENCH_DATA_VOLUME (the volume), DEVAILOOP_BENCH_CWD (a working copy in it, a git repository, under

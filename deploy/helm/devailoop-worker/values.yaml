@@ -42,9 +42,13 @@ secrets:
   # Optional: a GitHub App made elsewhere (the key is the .pem's contents).
   githubAppId: ""
   githubAppPrivateKey: ""
+  # Optional: Bitbucket Cloud instead of GitHub. The Atlassian account's email and its scoped API token (docs/git-providers.md).
+  # Set both or neither; not together with the GitHub App values.
+  bitbucketEmail: ""
+  bitbucketApiToken: ""
 
 # Other worker settings (the table in docs/remote-worker.md): a list of Kubernetes EnvVars.
-# DEVAILOOP_RUNNER is set by the chart to off, so that sessions run inside the pod.
+# DEVAILOOP_RUNNER is set by the chart: to off, so that sessions run inside the pod, or with runner.enabled to the runner.
 extraEnv: []
 
 # /data holds the worker's credential, the worker bundle (/data/bundle), the Agent SDK and Claude
@@ -99,7 +103,13 @@ seccompInstaller:
   enabled: false
   # The kubelet's seccomp folder on the node; change it for a kubelet with another root directory.
   hostPath: /var/lib/kubelet/seccomp
-  resources: {}
+  # Small, because a ResourceQuota on memory refuses a pod that sets no limit (runner.resourceQuota).
+  resources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+    limits:
+      memory: 32Mi
 
 # When the pod is stopped, a preStop hook asks the worker to hand its Runs back (SIGUSR2): they
 # go back in the queue without spending a restart. Set false to let SIGTERM stop it at once.
@@ -118,6 +128,90 @@ tolerations: []
 affinity: {}
 podAnnotations: {}
 podLabels: {}
+
+# The runner, with its Kubernetes backend: each session, Test command and check runs in a pod of its own in this
+# namespace instead of in the worker's pod, and Environments and devailoop-agent-base are built with rootless BuildKit
+# and pushed to your registry (docs/kubernetes-worker.md, "Sessions as pods"). Needs Kubernetes 1.33, a network plugin
+# that enforces NetworkPolicy, and a registry the cluster can pull from. Off: sessions run in the worker pod.
+runner:
+  enabled: false
+  # The published runner, at the version and digest the server recommends (as deploy/worker/compose.yaml pins it;
+  # a test keeps them equal). Needs a runner release with the Kubernetes backend (0.5.0 or later; the chart refuses an older
+  # tag): until the server recommends one, set tag and digest to that release. To update, run `helm upgrade` with the chart of the server's release or set both.
+  image:
+    repository: ghcr.io/rbfarrugia/devailoop-runner
+    tag: "0.4.0"
+    digest: sha256:ebc7ee46704ea3f7816e035273264ed545d37f0005cb7c1817b51a00f7b2576f
+    pullPolicy: IfNotPresent
+  # Where the images are kept. Required with runner.enabled. The runner pushes them, and the cluster's nodes pull them
+  # by digest. They are named <host>/<path>/devailoop-agent-base and <host>/<path>/devailoop-env-<project id>.
+  registry:
+    host: ""
+    path: devailoop
+    # Plain HTTP to the registry, for a registry of your own inside the cluster.
+    insecure: false
+    # The login that pushes (and the runner's registry client reads with). Or a Secret you made (existingSecret) with the
+    # keys DEVAILOOP_REGISTRY_USERNAME, DEVAILOOP_REGISTRY_PASSWORD and config.json (a Docker config.json for buildctl).
+    username: ""
+    password: ""
+    existingSecret: ""
+    # A Secret of type kubernetes.io/dockerconfigjson with pull access only, for the session pods (never the push login).
+    pullSecret: ""
+  # What each session pod may take (docs/agent-containers.md): memory in GiB, and CPUs (empty: no hard cap).
+  agent:
+    memoryGi: 8
+    cpus: ""
+    # "unconfined" if the nodes cannot use the seccomp profile (seccomp.localhostProfile, which seccompInstaller puts on
+    # the nodes); an AppArmor profile name only to name one of your own. Empty: the defaults.
+    seccomp: ""
+    apparmor: ""
+  # For a Local LLM: what a pod reaches (a Service name, or the address of the node the model runs on).
+  localLlmHost: ""
+  extraEnv: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+  # Builds run under these limits. Set the kubelet's podPidsLimit as well: pods have no process limit of their own.
+  buildkit:
+    image: moby/buildkit:rootless
+    resources:
+      requests:
+        cpu: "1"
+        memory: 2Gi
+      limits:
+        cpu: "4"
+        memory: 8Gi
+  # Only the worker reaches the runner, only the runner reaches BuildKit, and session pods reach neither, the worker
+  # nor the Kubernetes API.
+  networkPolicy:
+    enabled: true
+    # What the runner and BuildKit may reach beyond the cluster's DNS: the registry, Docker Hub, npm (HTTPS), and for
+    # the runner the Kubernetes API (443, or 6443 on some clusters). Add the port of a registry on another port.
+    runnerPorts: [80, 443, 6443]
+    # Reached by no session pod: private networks, which hold the cluster's pods, Services, nodes and API.
+    privateCidrs:
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+      - 100.64.0.0/10
+      - 169.254.0.0/16
+    # More to keep session pods from: a pod or Service range of your cluster outside privateCidrs, the API server's
+    # public address.
+    sessionExceptCidrs: []
+    # What session pods may reach inside those ranges (e.g. the Local LLM's address), and BuildKit (an in-cluster registry's).
+    sessionEgressCidrs: []
+    buildkitEgressCidrs: []
+  # Caps what the namespace's pods may take together. Off by default: it also counts what else runs in the namespace.
+  resourceQuota:
+    enabled: false
+    # The worker's concurrent-work setting on the Workers page. A command or a check may run beside each session.
+    concurrentWork: 4
+    # Memory and pods for the worker, the runner, BuildKit and engine pods.
+    otherMemoryGi: 24
+    otherPods: 10
 
 nameOverride: ""
 fullnameOverride: ""

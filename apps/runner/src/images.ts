@@ -1,6 +1,6 @@
 import { isEnvironmentImageOf } from '@devailoop/runner-shared';
 import { ENVIRONMENT_LABEL, INSTANCE_LABEL, OWNER_LABEL, SESSION_LABEL } from './docker-args';
-import type { Docker } from './server';
+import type { Docker } from './docker-cli';
 
 /** The repositories every Environment image is tagged in: `devailoop-env-<project id>`. */
 const ENVIRONMENT_REPOSITORY_PREFIX = 'devailoop-env-';
