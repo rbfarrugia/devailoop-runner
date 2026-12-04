@@ -164,6 +164,9 @@ spec:
             - name: DEVAILOOP_AGENT_APPARMOR
               value: {{ . | quote }}
             {{- end }}
+            # The runner takes the owner of the screenshot image (devailoop-screenshot) from its own image.
+            - name: DEVAILOOP_RUNNER_IMAGE
+              value: {{ include "devailoop-worker.runnerImage" . | quote }}
             # A Kubernetes runner is updated with the release (helm upgrade), never by itself.
             - name: DEVAILOOP_RUNNER_UPDATES
               value: "off"

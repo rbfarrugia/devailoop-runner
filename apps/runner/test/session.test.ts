@@ -258,6 +258,19 @@ describe("the sandbox check in the Agent's image", () => {
     expect(execs.filter((args) => args[0] === 'run')).toHaveLength(1);
   });
 
+  it('runs the check again after a failure, so a fixed host is noticed', async () => {
+    const { docker, execs } = fakeDocker(ECHO, {
+      image: { code: 0, stdout: 'sha256:abc\n' },
+      run: { code: 6, stderr: 'apply-seccomp: nested userns\n' },
+    });
+    const address = await listen(docker);
+    const runs = () => execs.filter((args) => args[0] === 'run').length;
+    expect(await checkSandboxInContainer(address)).toMatchObject({ available: false });
+    expect(runs()).toBe(1);
+    expect(await checkSandboxInContainer(address)).toMatchObject({ available: false });
+    expect(runs()).toBe(2);
+  });
+
   it('fails, saying why, when bubblewrap cannot run in the image', async () => {
     const { docker } = fakeDocker(ECHO, {
       image: { code: 0, stdout: 'sha256:abc\n' },
@@ -291,7 +304,7 @@ describe("the sandbox check in the Agent's image", () => {
     const check = await checkSandboxInContainer(await listen(docker));
     expect(check).toEqual({ available: false, reason: expect.stringContaining(said) });
     expect(check).toMatchObject({ reason: expect.stringContaining('docs/install.md, "Ubuntu 26.04 hosts"') });
-    expect(check).toMatchObject({ reason: expect.stringContaining('Restart the runner') });
+    expect(check).toMatchObject({ reason: expect.stringContaining('checks again each time it starts') });
   });
 
   it("fails with srt's first line and no Ubuntu pointer for any other srt failure", async () => {

@@ -14,7 +14,8 @@ import type {
 import { sandboxCheckReply, localLlmReply } from '../check-replies';
 import { SESSION_LABEL, engineExecKillArgs, execPidFile } from '../docker-args';
 import type { KubernetesImages } from '../kubernetes-images';
-import type { SandboxCheckReply } from '../protocol';
+import type { SandboxCheckReply, ScreenshotReply } from '../protocol';
+import { MAX_SCREENSHOT_OUTPUT_BYTES, screenshotInput, screenshotResults, screenshotRunLimitMs } from '../screenshot';
 import type { KubeApi, PodStatus } from './api';
 import {
   type PodSettings,
@@ -26,6 +27,8 @@ import {
   labelValue,
   ownSelector,
   sandboxCheckPod,
+  screenshotPod,
+  screenshotSelector,
   sessionPod,
 } from './pod-spec';
 import type { V1Pod } from '@kubernetes/client-node';
@@ -42,6 +45,10 @@ export interface KubernetesBackendOptions {
     /** The instance the runner is bound to, once it is. */
     instance: () => string | undefined;
   }) => KubernetesImages;
+  /** The screenshot image to run (`screenshotImageOf`, with the owner of the runner's own image), or why there is none. */
+  screenshotImage?: () => { image: string } | { problem: string };
+  /** How long the screenshot pod may run; worked out from the number of variants when not given. Replaced in tests. */
+  screenshotLimitMs?: number;
   log?: (line: string) => void;
   /** How long a pod may take to start, an image pull included. */
   startTimeoutMs?: number;
@@ -86,7 +93,10 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
   const images = options.images({
     instance: () => instance,
     checkSandbox: (reference) => checkSandboxOf(reference),
-    imagesInUse: async () => (await api.listPods(ownSelector(settings))).flatMap((pod) => pod.images),
+    imagesInUse: async () =>
+      [...(await api.listPods(ownSelector(settings))), ...(await api.listPods(screenshotSelector(settings)))].flatMap(
+        (pod) => pod.images,
+      ),
   });
 
   /** Deletes a pod and its Secret; what is already gone is fine, and a failure is logged, not thrown. */
@@ -263,7 +273,7 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
     }
   }
 
-  // The sandbox check is run once per image digest.
+  // A passing sandbox check is remembered per image digest; a failure is not, since the node may be fixed meanwhile.
   const sandboxChecks = new Map<string, Promise<SandboxCheckReply>>();
   function checkSandboxOf(reference: string): Promise<SandboxCheckReply> {
     let check = sandboxChecks.get(reference);
@@ -276,13 +286,93 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
         },
       );
       sandboxChecks.set(reference, check);
-      // A check that could not run at all is not remembered, so the next request tries again.
+      const forget = () => {
+        if (sandboxChecks.get(reference) === check) sandboxChecks.delete(reference);
+      };
       void check.then((reply) => {
-        if (!reply.available && reply.reason.startsWith('The sandbox check could not run'))
-          sandboxChecks.delete(reference);
-      });
+        if (!reply.available) forget();
+      }, forget);
     }
     return check;
+  }
+
+  /** Runs the screenshot pod for these pages and reads its answer. The time limit counts from the container's start. */
+  function runScreenshots(
+    image: string,
+    variants: { html: string }[],
+    signal: AbortSignal,
+  ): Promise<{ stdout: string; stopped?: string } | { problem: string }> {
+    type Result = { stdout: string; stopped?: string } | { problem: string };
+    const name = podName('screenshot');
+    return new Promise<Result>((resolve) => {
+      const stdin = new PassThrough();
+      stdin.on('error', () => {});
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      let created = false;
+      let timer: NodeJS.Timeout | undefined;
+      let closeStream: () => void = () => {};
+      const finish = (result: Result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        stdin.destroy();
+        closeStream();
+        if (created) void cleanUp(name, false);
+        resolve(result);
+      };
+      const onAbort = () => finish({ problem: 'The request was given up on.' });
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) return onAbort();
+      const out = sink((chunk) => {
+        stdout += chunk.toString('utf8');
+        if (stdout.length > MAX_SCREENSHOT_OUTPUT_BYTES)
+          finish({ stdout, stopped: 'the screenshots were too large and the tool was stopped before it' });
+      });
+      const err = sink((chunk) => void (stderr = (stderr + chunk.toString('utf8')).slice(-2000)));
+      void (async () => {
+        created = true;
+        await api.createPod(screenshotPod(settings, { name, image, instance }));
+        // Given up while the pod was being created: `finish` deleted a pod that did not exist yet.
+        if (settled) return void cleanUp(name, false);
+        log(`started ${name} (${image})`);
+        const started = await waitStarted(name, () => settled);
+        if (!started) return void cleanUp(name, false);
+        // On the time limit or the output cap, what was already screenshotted is kept: only the rest falls back.
+        timer = setTimeout(
+          () => finish({ stdout, stopped: 'the screenshot tool took too long and was stopped before it' }),
+          options.screenshotLimitMs ?? screenshotRunLimitMs(variants.length),
+        );
+        let ended: () => void = () => {};
+        const streamEnded = new Promise<void>((resolve) => (ended = resolve));
+        let attached = false;
+        if (!started.terminated) {
+          try {
+            const stream = await api.attach(name, { stdin, stdout: out, stderr: err }, ended);
+            closeStream = () => stream.close();
+            if (settled) stream.close();
+            attached = true;
+            stdin.end(screenshotInput(variants));
+          } catch (error) {
+            // The program may have ended since: then its log is what it said, and attach is refused.
+            const now = await api.podStatus(name).catch(() => null);
+            if (!now?.terminated) throw error;
+          }
+        }
+        if (attached) await streamEnded;
+        else await api.logs(name, out).catch(() => {});
+        const terminated = await waitEnded(name);
+        if (terminated?.oomKilled) return finish({ problem: 'The screenshot tool ran out of memory and was stopped.' });
+        if (terminated?.exitCode === 0) return finish({ stdout });
+        const why =
+          firstLine(stderr) || (terminated ? `exit ${terminated.exitCode}` : 'its pod did not say how it ended');
+        finish({ problem: `The screenshot tool failed: ${why}` });
+      })().catch((error: Error) =>
+        finish({ problem: `The screenshot pod ${name} could not be run: ${error.message}` }),
+      );
+    });
   }
 
   return {
@@ -470,6 +560,22 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
     ensureAgentBase: (input, context) => images.ensureAgentBase(input, context),
     baseImageId: () => images.baseImageId(),
 
+    async screenshot(input, { onPulling, signal }): Promise<ScreenshotReply> {
+      const found = options.screenshotImage?.() ?? {
+        problem: 'this runner has no published version, so it does not know which screenshot image to use',
+      };
+      if ('problem' in found) return { ok: false, reason: found.problem };
+      const copy = await images.screenshotImage(found.image, onPulling, signal);
+      if ('problem' in copy) return { ok: false, reason: copy.problem };
+      const ran = await runScreenshots(copy.reference, input.variants, signal);
+      if ('problem' in ran) return { ok: false, reason: ran.problem };
+      return {
+        ok: true,
+        pulledMs: copy.pulledMs,
+        results: screenshotResults(ran.stdout, input.variants.length, ran.stopped),
+      };
+    },
+
     async bindInstance(wanted) {
       // Pods of any runner in the namespace carry the session label; those of another instance are not ours to share with.
       const others = new Set<string>();
@@ -488,7 +594,7 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
 
     async removeLeftovers() {
       const selector = ownSelector(settings);
-      const pods = await api.listPods(selector);
+      const pods = [...(await api.listPods(selector)), ...(await api.listPods(screenshotSelector(settings)))];
       await Promise.all(pods.map((pod) => api.deletePod(pod.name)));
       const secrets = await api.listSecrets(selector);
       await Promise.all(secrets.map((secret) => api.deleteSecret(secret)));
@@ -496,8 +602,11 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
     },
 
     async busyReason() {
-      const pods = await api.listPods(ownSelector(settings));
-      return pods.length > 0 ? 'a session, command or engine pod is still running' : null;
+      const pods = [
+        ...(await api.listPods(ownSelector(settings))),
+        ...(await api.listPods(screenshotSelector(settings))),
+      ];
+      return pods.length > 0 ? 'a session, command, engine or screenshot pod is still running' : null;
     },
   };
 }

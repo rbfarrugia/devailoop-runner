@@ -10,6 +10,7 @@ import {
   localLlmCheckPod,
   quantityOf,
   sandboxCheckPod,
+  screenshotPod,
   sessionPod,
 } from '../src/kubernetes/pod-spec';
 
@@ -267,5 +268,41 @@ describe('quantities and labels', () => {
   it('keeps a label value valid', () => {
     expect(labelValue('worker-data')).toBe('worker-data');
     expect(labelValue('postgres://user@host/db?x=1')).toMatch(/^[0-9a-f]{40}$/);
+  });
+});
+
+describe('the pod of a screenshot run', () => {
+  const pod = screenshotPod(
+    { ...settings, pullSecret: 'pull' },
+    { name: 'devailoop-screenshot-1', image: 'img@sha256:a' },
+  );
+  const spec = pod.spec!;
+  const main = spec.containers[0]!;
+
+  it('is not a session, and has its own label and the runner as its owner', () => {
+    expect(pod.metadata!.labels).toEqual({ 'devailoop.screenshot': '1', 'devailoop.owner': 'worker-data' });
+  });
+
+  it('has no privilege, no token, no data volume, no environment and a read-only root', () => {
+    expect(main.securityContext).toMatchObject({
+      allowPrivilegeEscalation: false,
+      readOnlyRootFilesystem: true,
+      capabilities: { drop: ['ALL'] },
+    });
+    expect(spec).toMatchObject({
+      automountServiceAccountToken: false,
+      enableServiceLinks: false,
+      hostUsers: false,
+      securityContext: { runAsNonRoot: true, runAsUser: 1001, seccompProfile: { type: 'RuntimeDefault' } },
+      imagePullSecrets: [{ name: 'pull' }],
+    });
+    expect(main.env).toBeUndefined();
+    expect(main.command).toBeUndefined();
+    expect(spec.volumes!.every((volume) => volume.emptyDir?.medium === 'Memory')).toBe(true);
+    expect(JSON.stringify(spec)).not.toContain('persistentVolumeClaim');
+  });
+
+  it('takes the HTML on stdin and is limited to 2Gi', () => {
+    expect(main).toMatchObject({ stdin: true, stdinOnce: true, resources: { limits: { memory: '2Gi' } } });
   });
 });

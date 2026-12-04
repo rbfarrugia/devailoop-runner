@@ -1,10 +1,12 @@
 import { createLogger } from '@devailoop/runner-shared';
 import type { Server } from 'node:net';
+import { fileURLToPath } from 'node:url';
 import type { AgentContainerSettings } from '../docker-args';
 import { createKubernetesImages } from '../kubernetes-images';
 import { createRegistryClient } from '../registry';
+import { ownerOfRunnerImage, screenshotImageOf, verifyScreenshotImage } from '../screenshot';
 import { createRunnerServer } from '../server';
-import type { SelfUpdater } from '../self-update';
+import { type Cosign, type SelfUpdater, realCosign } from '../self-update';
 import { type KubeApi, createKubeApi } from './api';
 import { createKubernetesBackend } from './backend';
 import { type KubernetesConfig, kubernetesConfig } from './config';
@@ -28,15 +30,22 @@ export async function createKubernetesRunner(
   env: Record<string, string | undefined>,
   limits: AgentContainerSettings,
   api: (namespace: string) => KubeApi = createKubeApi,
+  signatures: { cosign: Cosign; trustedRoot: string } = {
+    cosign: realCosign,
+    trustedRoot: fileURLToPath(new URL('../sigstore/trusted_root.json', import.meta.url)),
+  },
 ): Promise<{ server: Server; summary: string; removed: { containers: number; images: number } } | { problem: string }> {
   const found = kubernetesConfig(env, limits);
   if ('problem' in found) return found;
   const config: KubernetesConfig = found.config;
   const kube = api(config.pods.namespace);
   const registry = createRegistryClient(config.registry);
+  // The runner's own image says whose screenshot image to use, as the Docker runner reads it from its container.
+  const screenshotImage = () => screenshotImageOf(env, ownerOfRunnerImage(env.DEVAILOOP_RUNNER_IMAGE ?? ''));
   const backend = createKubernetesBackend({
     api: kube,
     settings: config.pods,
+    screenshotImage,
     images: ({ checkSandbox, imagesInUse, instance }) =>
       createKubernetesImages({
         registry,
@@ -49,6 +58,11 @@ export async function createKubernetesRunner(
         checkSandbox,
         imagesInUse,
         instance,
+        screenshotReference: () => {
+          const found = screenshotImage();
+          return 'image' in found ? found.image : null;
+        },
+        verifyScreenshotImage: (image) => verifyScreenshotImage(signatures.cosign, signatures.trustedRoot, image),
         log: (line) => log.info(line),
       }),
   });

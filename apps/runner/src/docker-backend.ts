@@ -66,8 +66,20 @@ import {
   type EnsureBaseImageReply,
   type LocalLlmCheckReply,
   type SandboxCheckReply,
+  type ScreenshotReply,
 } from './protocol';
 import { localLlmReply, sandboxCheckReply } from './check-replies';
+import {
+  MAX_SCREENSHOT_OUTPUT_BYTES,
+  screenshotImageOf,
+  screenshotInput,
+  screenshotResults,
+  screenshotRunArgs,
+  screenshotRunLimitMs,
+  splitScreenshotImage,
+  verifyScreenshotImage,
+  ownerOfRunnerImage,
+} from './screenshot';
 import { type SelfUpdateDeps, createSelfUpdater } from './self-update';
 import { createRunnerServer } from './server';
 import type { Server } from 'node:net';
@@ -90,6 +102,14 @@ export interface DockerBackendOptions {
   exportBase?: typeof exportBase;
   /** The folder holding the files agent-base copies; replaced in tests. */
   agentBaseDir?: string;
+  /** The runner's environment, which names the screenshot image (`screenshotImageOf`); the process's own when not given. */
+  env?: Record<string, string | undefined>;
+  /** Checks the signature of the screenshot image before it is pulled: the digest it is on, or why it is not good. Not checked when absent. */
+  verifyImage?: (image: string) => Promise<{ digest: string } | { problem: string }>;
+  /** The runner's own container id, to read the owner of its image from (where the screenshot image is published). */
+  self?: string;
+  /** How long the screenshot container may run; worked out from the number of variants when not given. Replaced in tests. */
+  screenshotLimitMs?: number;
 }
 
 export interface RunnerOptions extends DockerBackendOptions {
@@ -100,8 +120,15 @@ export interface RunnerOptions extends DockerBackendOptions {
 /** The runner on Docker: the server with a Docker backend, and a self-updater that recreates its Compose service. */
 export function createRunner(options: RunnerOptions): Server {
   const log = options.log ?? ((line: string) => runnerLog.info(line));
+  const { selfUpdate } = options;
   return createRunnerServer({
-    backend: createDockerBackend(options),
+    backend: createDockerBackend({
+      verifyImage: selfUpdate?.cosign
+        ? (image) => verifyScreenshotImage(selfUpdate.cosign, selfUpdate.trustedRoot, image)
+        : undefined,
+      self: selfUpdate?.self || undefined,
+      ...options,
+    }),
     log,
     updater: (hooks) =>
       createSelfUpdater({
@@ -159,7 +186,8 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
     preparing = prepared.catch(() => {});
     return prepared;
   };
-  // The sandbox check is run once per image: an image with the same id gives the same answer.
+  // A passing sandbox check is remembered per image: an image with the same id passes again. A failure is not, since
+  // it mostly belongs to the host, which an admin may fix while the runner runs.
   const sandboxChecks = new Map<string, Promise<SandboxCheckReply>>();
 
   async function checkSandboxOf(image: string): Promise<SandboxCheckReply> {
@@ -174,10 +202,110 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
         .exec(sandboxCheckArgs({ name: containerName('check'), image, owner: options.dataVolume, instance, limits }))
         .then(({ code, stderr }) => sandboxCheckReply(code, stderr, limits, log));
       sandboxChecks.set(id, check);
-      // A check that could not run at all is not remembered, so the next request tries again.
-      check.catch(() => sandboxChecks.delete(id));
+      const forget = () => {
+        if (sandboxChecks.get(id) === check) sandboxChecks.delete(id);
+      };
+      void check.then((reply) => {
+        if (!reply.available) forget();
+      }, forget);
     }
     return check;
+  }
+
+  // The pull of the screenshot image, while there is one. It belongs to the runner, not to the request that began
+  // it, so it goes on when the worker stops waiting and the next request finds the image there.
+  let screenshotPull: Promise<string | null> | null = null;
+
+  /** Makes sure the screenshot image is here: the time a pull took that this call waited for, or why there is none. */
+  async function ensureScreenshotImage(
+    reference: string,
+    onPulling: () => void,
+    signal: AbortSignal,
+  ): Promise<{ pulledMs: number | null } | { problem: string }> {
+    // Run and tagged as repository:tag; a digest the reference is pinned to is only checked against what was verified.
+    const { name: image, pinned, runAs } = splitScreenshotImage(reference);
+    const present = await docker.exec(['image', 'inspect', '--format', '{{.Id}}', runAs]);
+    if (present.code === 0) return { pulledMs: null };
+    const started = Date.now();
+    onPulling();
+    if (!screenshotPull) {
+      log(`pulling ${reference}, the first use of the screenshot tool`);
+      const pull = (async () => {
+        const verified = await options.verifyImage?.(image);
+        if (verified && 'problem' in verified) return verified.problem;
+        // The digest the signature is on, not the tag again: the tag may have moved since it was checked.
+        if (verified && pinned && verified.digest !== pinned)
+          return `${image} is pinned to ${pinned}, but the signature is on ${verified.digest}`;
+        const target = verified ? `${image.replace(/:[^:/]+$/, '')}@${verified.digest}` : pinned ? reference : image;
+        const pulled = await docker.exec(['pull', target], { timeoutMs: 10 * 60_000 });
+        if (pulled.code !== 0) return `${target} could not be pulled: ${firstLine(pulled.stderr)}`;
+        if (target === image) return null;
+        const tagged = await docker.exec(['tag', target, image]);
+        return tagged.code === 0 ? null : `${target} could not be tagged ${image}: ${firstLine(tagged.stderr)}`;
+      })();
+      screenshotPull = pull.finally(() => void (screenshotPull = null));
+      screenshotPull.catch(() => {});
+    }
+    const waited = await new Promise<string | null | 'stopped'>((resolve, reject) => {
+      const stop = () => resolve('stopped');
+      if (signal.aborted) return stop();
+      signal.addEventListener('abort', stop, { once: true });
+      screenshotPull!.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+    });
+    if (waited === 'stopped')
+      return { problem: 'The wait for the screenshot tool was given up; its image is still being pulled.' };
+    return waited ? { problem: waited } : { pulledMs: Date.now() - started };
+  }
+
+  /** The owner of the runner's own image, which is where the screenshot image is published too; null when it cannot be told. */
+  async function ownImageOwner(): Promise<string | null> {
+    if (!options.self) return null;
+    const found = await docker.exec(['container', 'inspect', '--format', '{{.Config.Image}}', options.self]);
+    return found.code === 0 ? ownerOfRunnerImage(found.stdout) : null;
+  }
+
+  /** Runs the screenshot container for these pages and reads its answer. */
+  function runScreenshots(
+    image: string,
+    variants: { html: string }[],
+    signal: AbortSignal,
+  ): Promise<{ stdout: string; stopped?: string } | { problem: string }> {
+    return new Promise((resolve) => {
+      const name = containerName('screenshot');
+      const child = docker.spawn(screenshotRunArgs(image, name), {});
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      const finish = (result: { stdout: string; stopped?: string } | { problem: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        void docker.exec(['rm', '--force', name]);
+        resolve(result);
+      };
+      const onAbort = () => finish({ problem: 'The request was given up on.' });
+      // On the time limit or the output cap, what was already screenshotted is kept: only the rest falls back.
+      const timer = setTimeout(
+        () => finish({ stdout, stopped: 'the screenshot tool took too long and was stopped before it' }),
+        options.screenshotLimitMs ?? screenshotRunLimitMs(variants.length),
+      );
+      signal.addEventListener('abort', onAbort, { once: true });
+      child.stdout?.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+        if (stdout.length > MAX_SCREENSHOT_OUTPUT_BYTES)
+          finish({ stdout, stopped: 'the screenshots were too large and the tool was stopped before it' });
+      });
+      child.stderr?.on('data', (chunk: Buffer) => void (stderr = (stderr + chunk.toString('utf8')).slice(-2000)));
+      child.on('error', (error) => finish({ problem: `docker could not be started: ${error.message}` }));
+      child.on('close', (code) =>
+        finish(
+          code === 0 ? { stdout } : { problem: `The screenshot tool failed: ${firstLine(stderr) || `exit ${code}`}` },
+        ),
+      );
+      child.stdin?.on('error', () => {});
+      child.stdin?.end(screenshotInput(variants));
+    });
   }
 
   /** Starts a `docker run` and reports its output; it ends with the exit, after the container is looked at and removed. */
@@ -638,6 +766,20 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
     },
 
     baseImageId: () => baseImageId(docker, AGENT_BASE_IMAGE),
+
+    async screenshot(input, { onPulling, signal }): Promise<ScreenshotReply> {
+      const found = screenshotImageOf(options.env ?? process.env, await ownImageOwner());
+      if ('problem' in found) return { ok: false, reason: found.problem };
+      const ready = await ensureScreenshotImage(found.image, onPulling, signal);
+      if ('problem' in ready) return { ok: false, reason: ready.problem };
+      const ran = await runScreenshots(splitScreenshotImage(found.image).runAs, input.variants, signal);
+      if ('problem' in ran) return { ok: false, reason: ran.problem };
+      return {
+        ok: true,
+        pulledMs: ready.pulledMs,
+        results: screenshotResults(ran.stdout, input.variants.length, ran.stopped),
+      };
+    },
 
     async bindInstance(wanted) {
       const others = await otherInstances(docker, wanted);

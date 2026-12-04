@@ -11,7 +11,7 @@ export const SWAP_LABEL = 'devailoop.runner-swap';
 const PROJECT_LABEL = 'com.docker.compose.project';
 const VERSION_LABEL = 'org.opencontainers.image.version';
 const SOCKET = '/var/run/docker.sock';
-const OIDC_ISSUER = 'https://token.actions.githubusercontent.com';
+export const OIDC_ISSUER = 'https://token.actions.githubusercontent.com';
 const SEMVER = /^\d+\.\d+\.\d+$/;
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 /** The published runner image: `ghcr.io/<owner>/devailoop-runner`, with a tag or digest or neither. */

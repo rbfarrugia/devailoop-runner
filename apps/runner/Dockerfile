@@ -4,15 +4,23 @@
 # that source alone: the context is the root of the public repository, or of DevAILoop's repository.
 #   docker build -f apps/runner/Dockerfile --build-arg DEVAILOOP_VERSION=1.2.3 .
 
+# The BuildKit version whose buildctl the runner carries: the Helm chart's BuildKit image (runner.buildkit.image) and
+# deploy/kubernetes/buildkitd.yaml name the same one (a test keeps them equal).
+ARG BUILDKIT_VERSION=v0.35.1
+# Pinned by digest too (the multi-arch index of that tag), so a moved tag cannot change the buildctl the image carries.
+FROM moby/buildkit:${BUILDKIT_VERSION}@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c AS buildkit
+
 FROM node:24-bookworm-slim AS bundle
-# The bundler, at the version DevAILoop's repository pins (a test keeps them equal).
-ARG ESBUILD_VERSION=0.28.2
-# The runner's one dependency from outside the repository (the Kubernetes backend's API client), bundled
-# into the runner, at the version DevAILoop's lockfile resolves (a test keeps them equal). Its own
-# dependencies are not pinned here: the public repository has no lockfile yet.
-ARG KUBERNETES_CLIENT_VERSION=2.0.2
+# Everything bundled into the runner (the bundler, the Kubernetes API client and all their dependencies) comes
+# from the lockfile of the build context's root: DevAILoop's own, or the public repository's, which
+# apps/runner/public/lock.mjs derives from it (a test keeps their versions equal). Frozen, so two builds of
+# the same commit bundle the same versions.
 WORKDIR /app
-RUN npm install --no-save --no-package-lock --ignore-scripts esbuild@${ESBUILD_VERSION} @kubernetes/client-node@${KUBERNETES_CLIENT_VERSION}
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY apps/runner/package.json apps/runner/package.json
+COPY packages/runner-shared/package.json packages/runner-shared/package.json
+RUN corepack enable \
+ && pnpm install --frozen-lockfile --ignore-scripts --filter @devailoop/runner...
 COPY apps/runner apps/runner
 COPY packages/runner-shared packages/runner-shared
 RUN node apps/runner/bundle.mjs /out
@@ -38,6 +46,8 @@ COPY --from=docker:28-cli /usr/local/libexec/docker/cli-plugins/docker-buildx /u
 # compose: an update on an install with compose.yaml (the server's file) beside compose.override.yaml runs `docker compose up -d`
 # from a helper container (src/compose-update.ts). Version 2.24 or later is needed (for `required: false` in env_file).
 COPY --from=docker:28-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
+# buildctl: on Kubernetes the runner builds images with `buildctl` against the BuildKit Deployment (src/kubernetes-images.ts).
+COPY --from=buildkit /usr/bin/buildctl /usr/local/bin/buildctl
 WORKDIR /app
 COPY --from=bundle /out/ /app/
 # The compose file this release carries: the helper replaces the user's unedited compose.yaml with it, pinned to this image.

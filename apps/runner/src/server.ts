@@ -8,6 +8,7 @@ import {
   isEnvironmentImageOf,
 } from '@devailoop/runner-shared';
 import { type EnsureBaseImageInput, ensureBaseImageProblem } from './agent-base';
+import { PULLING_LOG, screenshotProblem } from './screenshot';
 import type { ContainerBackend, EngineContainer, RunEvents } from './backend';
 import { allowedEnv, commandListsProblem, cwdProblem, localLlmCheckProblem } from './request-checks';
 import { type EngineProfile, profileOf } from './engines';
@@ -422,6 +423,24 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
     socket.end(encodeFrame(Frame.reply, JSON.stringify(reply)));
   }
 
+  /** Takes the screenshots, telling the worker when a pull begins. The pull is the backend's, so it outlives the worker's wait. */
+  async function serveScreenshot(socket: Socket, request: Extract<RunnerRequest, { kind: 'screenshot' }>) {
+    const problem = screenshotProblem(request);
+    if (problem) return refuseWith(socket, problem);
+    const { signal } = logFrames(socket);
+    const reply = await backend.screenshot(
+      { variants: request.variants.map(({ html }) => ({ html })) },
+      {
+        signal,
+        onPulling: () => {
+          if (!socket.destroyed) socket.write(encodeFrame(Frame.log, PULLING_LOG));
+        },
+      },
+    );
+    log(reply.ok ? `took ${reply.results.length} screenshot(s)` : `screenshots failed: ${reply.reason}`);
+    if (!socket.destroyed) socket.end(encodeFrame(Frame.reply, JSON.stringify(reply)));
+  }
+
   async function serveBuild(socket: Socket, request: Extract<RunnerRequest, { kind: 'build-image' }>) {
     const { projectId, dockerfile } = request;
     if (!isProjectId(projectId)) return refuseWith(socket, 'the build must name a Project by its id');
@@ -463,6 +482,7 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
           request.kind === 'engine-command' ||
           request.kind === 'engine-container' ||
           request.kind === 'build-image' ||
+          request.kind === 'screenshot' ||
           request.kind === 'ensure-base-image')
       )
         return void socket.end(
@@ -472,6 +492,7 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
         request.kind === 'session' ||
         request.kind === 'command' ||
         request.kind === 'build-image' ||
+        request.kind === 'screenshot' ||
         request.kind === 'ensure-base-image' ||
         request.kind === 'engine-container' ||
         request.kind === 'engine-command'
@@ -543,6 +564,8 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
             (reply) => socket.end(encodeFrame(Frame.reply, JSON.stringify(reply))),
             failed,
           );
+        } else if (request.kind === 'screenshot') {
+          serveScreenshot(socket, request).catch(failed);
         } else if (request.kind === 'ensure-base-image') {
           serveEnsureBase(socket, request).catch(failed);
         } else if (request.kind === 'base-image') {

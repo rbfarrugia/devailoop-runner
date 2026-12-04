@@ -85,12 +85,22 @@ const images = (reference: string | null = 'registry.example.com/devailoop-agent
     pruneEnvironmentImages: async () => ({ removed: [] }),
     removeLeftoverCandidates: async () => 0,
     otherInstances: async () => [],
+    screenshotImage: async () => ({
+      reference: 'registry.example.com/devailoop-screenshot@sha256:abc',
+      pulledMs: null,
+    }),
   }) as KubernetesImages;
 
-function backendOf(cluster: ReturnType<typeof fakeApi>, reference?: string | null) {
+function backendOf(
+  cluster: ReturnType<typeof fakeApi>,
+  reference?: string | null,
+  extra: Partial<Parameters<typeof createKubernetesBackend>[0]> = {},
+) {
   return createKubernetesBackend({
     api: cluster.api,
     settings,
+    screenshotImage: () => ({ image: 'ghcr.io/acme/devailoop-screenshot:1.2.3' }),
+    ...extra,
     images: () => images(reference),
     log: () => {},
     pollMs: 1,
@@ -422,6 +432,25 @@ describe('the Kubernetes backend', () => {
     expect(context!.seccompProfile ?? checkPod!.spec!.securityContext?.seccompProfile).toBeDefined();
   });
 
+  it('runs the sandbox check again after a failure, but remembers a pass', async () => {
+    const created: string[] = [];
+    const checked = (code: number) => {
+      const cluster = failingCheck(code, 'bwrap: No permissions to create new namespace\n');
+      const create = cluster.api.createPod;
+      cluster.api.createPod = async (pod) => (created.push(pod.metadata!.name!), create(pod));
+      return backendOf(cluster);
+    };
+    const failing = checked(4);
+    expect(await failing.checkSandbox()).toMatchObject({ available: false });
+    expect(await failing.checkSandbox()).toMatchObject({ available: false });
+    expect(created).toHaveLength(2);
+    created.length = 0;
+    const passing = checked(0);
+    expect(await passing.checkSandbox()).toEqual({ available: true });
+    expect(await passing.checkSandbox()).toEqual({ available: true });
+    expect(created).toHaveLength(1);
+  });
+
   it('says what controls the runner’s pods when the sandbox check fails, not the worker’s chart values', async () => {
     const proc = await backendOf(
       failingCheck(4, "bwrap: Can't mount proc on /newroot/proc: Operation not permitted\n"),
@@ -502,5 +531,149 @@ describe('the Kubernetes backend', () => {
     expect(result.containers).toBe(1);
     expect([...cluster.pods.keys()].sort()).toEqual(['not-ours', 'other-owner']);
     expect([...cluster.secrets.keys()]).toEqual(['other-owner']);
+  });
+
+  describe('screenshots', () => {
+    const variants = [{ html: '<p>a</p>' }, { html: '<p>b</p>' }];
+    const png = Buffer.from('png').toString('base64');
+    const lines = (...results: object[]) => results.map((r) => JSON.stringify(r)).join('\n') + '\n';
+    const podOf = (cluster: ReturnType<typeof fakeApi>) => [...cluster.pods.keys()][0]!;
+    const noBackendSignal = new AbortController().signal;
+
+    it('runs the pages in a pod of their own, sent on stdin, and reads its output lines', async () => {
+      const cluster = fakeApi();
+      let received = '';
+      const attach = cluster.api.attach;
+      cluster.api.attach = (pod, io, onClose) => {
+        io.stdin.on('data', (chunk: Buffer) => (received += chunk.toString()));
+        return attach(pod, io, onClose);
+      };
+      const pulling = vi.fn();
+      const reply = backendOf(cluster).screenshot({ variants }, { onPulling: pulling, signal: noBackendSignal });
+      await vi.waitFor(() => expect(cluster.attached.size).toBe(1));
+      const name = podOf(cluster);
+      const pod = cluster.pods.get(name)!;
+      expect(pod.metadata!.labels).toMatchObject({ 'devailoop.screenshot': '1', 'devailoop.owner': 'worker-data' });
+      expect(pod.metadata!.labels).not.toHaveProperty('devailoop.session');
+      expect(pod.spec!.containers[0]!.image).toBe('registry.example.com/devailoop-screenshot@sha256:abc');
+      const io = cluster.attached.get(name)!;
+      io.stdout.write(lines({ index: 0, png }, { index: 1, error: 'too tall' }));
+      cluster.status.set(name, { started: true, terminated: { exitCode: 0, signal: null, oomKilled: false } });
+      io.end();
+      expect(await reply).toEqual({
+        ok: true,
+        pulledMs: null,
+        results: [{ png }, { error: 'too tall' }],
+      });
+      expect(JSON.parse(received)).toEqual({ variants, timeoutMs: 15_000 });
+      await vi.waitFor(() => expect(cluster.pods.size).toBe(0));
+    });
+
+    it('keeps what was screenshotted when the time limit comes, and removes the pod', async () => {
+      const cluster = fakeApi();
+      const reply = backendOf(cluster, undefined, { screenshotLimitMs: 300 }).screenshot(
+        { variants },
+        { onPulling: () => {}, signal: noBackendSignal },
+      );
+      await vi.waitFor(() => expect(cluster.attached.size).toBe(1));
+      cluster.attached.get(podOf(cluster))!.stdout.write(lines({ index: 0, png }));
+      expect(await reply).toMatchObject({
+        ok: true,
+        results: [{ png }, { error: 'the screenshot tool took too long and was stopped before it' }],
+      });
+      await vi.waitFor(() => expect(cluster.pods.size).toBe(0));
+    });
+
+    it('removes the pod when the request is given up on', async () => {
+      const cluster = fakeApi();
+      const controller = new AbortController();
+      const reply = backendOf(cluster).screenshot({ variants }, { onPulling: () => {}, signal: controller.signal });
+      await vi.waitFor(() => expect(cluster.attached.size).toBe(1));
+      controller.abort();
+      expect(await reply).toEqual({ ok: false, reason: 'The request was given up on.' });
+      await vi.waitFor(() => expect(cluster.pods.size).toBe(0));
+    });
+
+    it('removes the pod when the request is given up on while it is being created', async () => {
+      const cluster = fakeApi();
+      const controller = new AbortController();
+      const create = cluster.api.createPod;
+      let createdNow: () => void = () => {};
+      const created = new Promise<void>((resolve) => (createdNow = resolve));
+      cluster.api.createPod = async (pod) => {
+        controller.abort();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await create(pod);
+        createdNow();
+      };
+      const backend = backendOf(cluster);
+      const reply = await backend.screenshot({ variants }, { onPulling: () => {}, signal: controller.signal });
+      expect(reply).toEqual({ ok: false, reason: 'The request was given up on.' });
+      // The pod only exists from here on: it is what the runner deletes afterwards that is checked.
+      await created;
+      await vi.waitFor(() => expect(cluster.pods.size).toBe(0));
+      expect(await backend.busyReason()).toBeNull();
+    });
+
+    it('removes the pod when the request is given up on before its container has started', async () => {
+      const cluster = fakeApi();
+      const controller = new AbortController();
+      cluster.api.createPod = async (pod) => {
+        cluster.pods.set(pod.metadata!.name!, pod);
+        cluster.status.set(pod.metadata!.name!, { started: false });
+        setTimeout(() => controller.abort(), 20);
+      };
+      const backend = backendOf(cluster);
+      const reply = await backend.screenshot({ variants }, { onPulling: () => {}, signal: controller.signal });
+      expect(reply).toEqual({ ok: false, reason: 'The request was given up on.' });
+      await vi.waitFor(() => expect(cluster.pods.size).toBe(0));
+      expect(await backend.busyReason()).toBeNull();
+    });
+
+    it('reads the log of a program that ended before the attach', async () => {
+      const cluster = fakeApi();
+      cluster.api.createPod = async (pod) => {
+        cluster.pods.set(pod.metadata!.name!, pod);
+        cluster.status.set(pod.metadata!.name!, {
+          started: true,
+          terminated: { exitCode: 0, signal: null, oomKilled: false },
+        });
+      };
+      cluster.api.logs = async (_pod, out) => void out.write(Buffer.from(lines({ index: 0, png }, { index: 1, png })));
+      expect(
+        await backendOf(cluster).screenshot({ variants }, { onPulling: () => {}, signal: noBackendSignal }),
+      ).toMatchObject({ ok: true, results: [{ png }, { png }] });
+    });
+
+    it('says why when the pod fails or the image is not to be had', async () => {
+      const cluster = fakeApi();
+      const reply = backendOf(cluster).screenshot({ variants }, { onPulling: () => {}, signal: noBackendSignal });
+      await vi.waitFor(() => expect(cluster.attached.size).toBe(1));
+      const name = podOf(cluster);
+      cluster.status.set(name, { started: true, terminated: { exitCode: 1, signal: null, oomKilled: false } });
+      cluster.attached.get(name)!.end();
+      expect(await reply).toEqual({ ok: false, reason: 'The screenshot tool failed: exit 1' });
+      const refused = createKubernetesBackend({
+        api: fakeApi().api,
+        settings,
+        images: () => images(),
+        log: () => {},
+        screenshotImage: () => ({ problem: 'no version' }),
+      });
+      expect(await refused.screenshot({ variants }, { onPulling: () => {}, signal: noBackendSignal })).toEqual({
+        ok: false,
+        reason: 'no version',
+      });
+    });
+
+    it('counts a screenshot pod in what the runner removes and in being busy', async () => {
+      const cluster = fakeApi();
+      const backend = backendOf(cluster);
+      void backend.screenshot({ variants }, { onPulling: () => {}, signal: noBackendSignal });
+      await vi.waitFor(() => expect(cluster.pods.size).toBe(1));
+      expect(await backend.busyReason()).toMatch(/screenshot pod/);
+      expect((await backend.removeLeftovers()).containers).toBe(1);
+      expect(cluster.pods.size).toBe(0);
+    });
   });
 });

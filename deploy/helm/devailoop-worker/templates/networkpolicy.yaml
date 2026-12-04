@@ -149,4 +149,24 @@ spec:
         - ipBlock:
             cidr: {{ . }}
         {{- end }}
+---
+# A screenshot pod (the runner's, labelled devailoop.screenshot and the claim's name as its owner) renders a design variant
+# and has no network at all: no ingress, no egress, not even DNS. It is selected by labels of its own, apart from the
+# session policy above, so a change there cannot open it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "devailoop-worker.fullname" . }}-screenshots
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      devailoop.screenshot: "1"
+      devailoop.owner: {{ include "devailoop-worker.dataClaim" . | quote }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []
 {{- end }}

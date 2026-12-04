@@ -5,6 +5,7 @@ import type {
   LocalLlmCheckReply,
   PruneImagesReply,
   SandboxCheckReply,
+  ScreenshotReply,
 } from './protocol';
 import type { EngineProfile } from './engines';
 
@@ -132,6 +133,14 @@ export interface ContainerBackend {
   pruneEnvironmentImages(keep: Record<string, string[]>): Promise<PruneImagesReply>;
   /** Make devailoop-agent-base from the runner's recipe unless the image already comes from it. Null when the worker went away. */
   ensureAgentBase(input: EnsureBaseImageInput, context: BuildContext): Promise<EnsureBaseImageReply | null>;
+  /**
+   * Take a screenshot of each page in the screenshot image, pulling the image first when it is not there. `onPulling` is
+   * called when a pull begins that this request waits for; the pull is not undone when `signal` aborts.
+   */
+  screenshot(
+    input: { variants: { html: string }[] },
+    context: { onPulling(): void; signal: AbortSignal },
+  ): Promise<ScreenshotReply>;
   /** The id of devailoop-agent-base, or null when there is none. */
   baseImageId(): Promise<string | null>;
   /** Binds the backend to the instance, or says why it may not serve it: another instance already uses this host. */

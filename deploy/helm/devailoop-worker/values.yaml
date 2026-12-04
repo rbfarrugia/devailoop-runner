@@ -140,8 +140,8 @@ runner:
   # tag): until the server recommends one, set tag and digest to that release. To update, run `helm upgrade` with the chart of the server's release or set both.
   image:
     repository: ghcr.io/rbfarrugia/devailoop-runner
-    tag: "0.4.0"
-    digest: sha256:ebc7ee46704ea3f7816e035273264ed545d37f0005cb7c1817b51a00f7b2576f
+    tag: "0.5.0"
+    digest: sha256:5f782819bdab5e0daf663d15c8ea277cfe39a135b214d806281c9d6bb607e000
     pullPolicy: IfNotPresent
   # Where the images are kept. Required with runner.enabled. The runner pushes them, and the cluster's nodes pull them
   # by digest. They are named <host>/<path>/devailoop-agent-base and <host>/<path>/devailoop-env-<project id>.
@@ -175,8 +175,10 @@ runner:
     limits:
       memory: 1Gi
   # Builds run under these limits. Set the kubelet's podPidsLimit as well: pods have no process limit of their own.
+  # Pinned to the BuildKit version of the buildctl in the runner image (apps/runner/Dockerfile, BUILDKIT_VERSION; a test
+  # keeps them equal). If you name another image, keep buildctl and buildkitd on the same version.
   buildkit:
-    image: moby/buildkit:rootless
+    image: moby/buildkit:v0.35.1-rootless
     resources:
       requests:
         cpu: "1"

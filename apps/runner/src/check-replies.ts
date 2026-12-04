@@ -15,7 +15,7 @@ function srtFailureReason(stderr: string, limits: AgentContainerSettings): strin
       (limits.seccomp === 'unconfined'
         ? ''
         : "If the host cannot use the runner's system-call profile, set DEVAILOOP_AGENT_SECCOMP=unconfined for the runner. ");
-  return `srt, which runs every command of the Agent's sessions in the sandbox, cannot run a command in the Agent's image: ${said}. ${advice}Restart the runner after changing the host.`.replace(
+  return `srt, which runs every command of the Agent's sessions in the sandbox, cannot run a command in the Agent's image: ${said}. ${advice}The worker checks again each time it starts, so the runner need not be restarted.`.replace(
     /\. {2}/g,
     '. ',
   );
@@ -74,7 +74,7 @@ export function sandboxCheckReply(
       (firstLine(stderr) || `exit code ${code}`);
     return {
       available: false,
-      reason: `${code === 6 ? "srt, which runs every command of the Agent's sessions in the sandbox," : 'bubblewrap, which the sandbox is built on,'} cannot run in a pod of the Agent's image: ${said}. ${kubernetesAdvice(stderr, limits)} Restart the runner after changing its settings or the node.`,
+      reason: `${code === 6 ? "srt, which runs every command of the Agent's sessions in the sandbox," : 'bubblewrap, which the sandbox is built on,'} cannot run in a pod of the Agent's image: ${said}. ${kubernetesAdvice(stderr, limits)} The worker checks again each time it starts; the runner need not be restarted unless its settings changed.`,
     };
   }
   if (code === 6) {

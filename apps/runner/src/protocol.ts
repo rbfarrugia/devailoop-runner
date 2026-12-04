@@ -33,9 +33,9 @@ export const Frame = {
  * the one component customers update by hand, so the protocol is additive: a new request adds 1
  * here, and the worker raises the minimum it needs (`MIN_RUNNER_PROTOCOL_VERSION` in the worker's
  * runner-check.ts) only when it starts sending a request that older runners do not know.
- * Version 1 is every request below, `hello` included.
+ * Version 1 is every request below, `hello` included. Version 5 adds `screenshot`.
  */
-export const RUNNER_PROTOCOL_VERSION = 4;
+export const RUNNER_PROTOCOL_VERSION = 5;
 
 export type FrameType = (typeof Frame)[keyof typeof Frame];
 
@@ -171,7 +171,14 @@ export type RunnerRequest =
    * checks the image's signature, pulls it by digest and has a helper container replace the runner. The
    * runner takes no new work from the moment it accepts, and answers `swapping` when the helper has started.
    */
-  | { kind: 'self-update'; version: string; digest: string };
+  | { kind: 'self-update'; version: string; digest: string }
+  /**
+   * Protocol 5. Take a screenshot of each of these standalone HTML pages (design variants a model wrote, so
+   * untrusted) in a headless browser, in the devailoop-screenshot image, which the runner pulls the first time
+   * (a log frame tells the worker it has begun, and the pull goes on if the worker stops waiting). The container
+   * has no network and no capability; each page gets 15 seconds. Nothing is stored: the reply carries the PNGs.
+   */
+  | { kind: 'screenshot'; variants: { html: string }[] };
 
 /** How a `self-update` ended. `busy` marks a `refused` whose only reason is a container or build still running. */
 export interface SelfUpdateReply {
@@ -259,6 +266,15 @@ export type PruneImagesReply = { removed: string[] };
 
 /** How ensuring devailoop-agent-base ended: it is there (`skipped` when it already was), or why it is not. */
 export type EnsureBaseImageReply = { built: true; image: string; skipped: boolean } | { built: false; reason: string };
+
+/**
+ * How a `screenshot` ended. `ok` carries one result for each variant, in order: a PNG (base64) or why that variant has
+ * none; `pulledMs` is how long the pull this request waited for took, null when the image was already there.
+ * Otherwise `reason` says why no variant could be screenshotted (the image could not be pulled, or the browser could not run).
+ */
+export type ScreenshotReply =
+  | { ok: true; pulledMs: number | null; results: ({ png: string } | { error: string })[] }
+  | { ok: false; reason: string };
 
 /** The id of devailoop-agent-base, or null when it is not there. */
 export type BaseImageReply = { id: string | null };

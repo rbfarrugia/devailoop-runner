@@ -328,3 +328,74 @@ export function localLlmCheckPod(
     command: ['sh', '-c', LOCAL_LLM_CHECK_SCRIPT, 'sh', url, body],
   });
 }
+
+/** The label of a screenshot pod. It has no session label: it is not a session, so no policy or selector of sessions reaches it. */
+export const SCREENSHOT_LABEL = 'devailoop.screenshot';
+
+/** The label selector for the screenshot pods of this runner. */
+export const screenshotSelector = (settings: Pick<PodSettings, 'owner'>) =>
+  `${SCREENSHOT_LABEL}=1,${OWNER_LABEL}=${labelValue(settings.owner)}`;
+
+/**
+ * The pod of one screenshot run (the counterpart of `screenshotRunArgs`): the screenshot image with its own entrypoint, the
+ * pages on stdin, nothing of the data volume, no service account, no variable and no init. A read-only root with the two
+ * places the browser writes to, in memory; the memory limit holds those too. Chromium runs without its own sandbox, so
+ * the pod's seccomp and AppArmor profiles are the runtime's, not the Agent's. Its network is shut by a NetworkPolicy
+ * that selects the screenshot label (docs/kubernetes-worker.md).
+ */
+export function screenshotPod(
+  settings: Pick<PodSettings, 'namespace' | 'owner' | 'pullSecret' | 'workerNode'>,
+  input: { name: string; image: string; instance?: string },
+): V1Pod {
+  return {
+    apiVersion: 'v1',
+    kind: 'Pod',
+    metadata: {
+      name: input.name,
+      namespace: settings.namespace,
+      labels: {
+        [SCREENSHOT_LABEL]: '1',
+        [OWNER_LABEL]: labelValue(settings.owner),
+        ...(input.instance ? { [INSTANCE_LABEL]: labelValue(input.instance) } : {}),
+      },
+    },
+    spec: {
+      restartPolicy: 'Never',
+      automountServiceAccountToken: false,
+      enableServiceLinks: false,
+      hostUsers: false,
+      terminationGracePeriodSeconds: 5,
+      ...(settings.pullSecret ? { imagePullSecrets: [{ name: settings.pullSecret }] } : {}),
+      securityContext: {
+        runAsNonRoot: true,
+        runAsUser: AGENT_UID,
+        runAsGroup: AGENT_UID,
+        seccompProfile: { type: 'RuntimeDefault' },
+      },
+      containers: [
+        {
+          name: CONTAINER_NAME,
+          image: input.image,
+          imagePullPolicy: 'IfNotPresent',
+          stdin: true,
+          stdinOnce: true,
+          securityContext: {
+            allowPrivilegeEscalation: false,
+            readOnlyRootFilesystem: true,
+            capabilities: { drop: ['ALL'] },
+            appArmorProfile: { type: 'RuntimeDefault' },
+          },
+          resources: { limits: { memory: '2Gi' }, requests: { cpu: '500m', memory: '1Gi' } },
+          volumeMounts: [
+            { name: 'tmp', mountPath: '/tmp' },
+            { name: 'shm', mountPath: '/dev/shm' },
+          ],
+        },
+      ],
+      volumes: [
+        { name: 'tmp', emptyDir: { medium: 'Memory', sizeLimit: '256Mi' } },
+        { name: 'shm', emptyDir: { medium: 'Memory', sizeLimit: '256Mi' } },
+      ],
+    },
+  };
+}

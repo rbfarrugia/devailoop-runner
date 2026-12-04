@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { connect } from 'node:net';
 import { basename } from 'node:path';
+import { PULLING_LOG } from './screenshot';
 import { PassThrough, Writable } from 'node:stream';
 import {
   type BaseImageReply,
@@ -310,6 +311,61 @@ export function ensureBaseImageInContainer(
       settle({ built: false, reason: 'The runner closed the connection before the build finished.' }),
     );
     socket.write(requestFrame(address, { kind: 'ensure-base-image', ...input }));
+  });
+}
+
+/** How asking for screenshots ended, as the worker needs it. */
+export type ScreenshotAnswer =
+  | { ok: true; pulledMs: number | null; results: ({ png: string } | { error: string })[] }
+  | { ok: false; reason: string; unreachable?: true; unsupported?: true };
+
+/**
+ * Has the runner (protocol 5) screenshot these pages. `onPulling` is called when the runner begins to pull the
+ * screenshot image, the first time. Aborting the signal stops the wait only: the runner's pull goes on. Never throws.
+ */
+export function screenshotInContainer(
+  address: string,
+  variants: { html: string }[],
+  options: { onPulling?: () => void; signal?: AbortSignal } = {},
+): Promise<ScreenshotAnswer> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const socket = connect(connectionOptions(address));
+    const settle = (answer: ScreenshotAnswer) => {
+      if (settled) return;
+      settled = true;
+      options.signal?.removeEventListener('abort', onAbort);
+      socket.destroy();
+      resolve(answer);
+    };
+    const onAbort = () => settle({ ok: false, reason: 'The wait for the screenshots was given up.' });
+    if (options.signal?.aborted) return onAbort();
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    const reader = new FrameReader((type, payload) => {
+      if (type === Frame.log) {
+        if (payload.toString('utf8') === PULLING_LOG) options.onPulling?.();
+      } else if (type === Frame.reply) settle(JSON.parse(payload.toString('utf8')) as ScreenshotAnswer);
+      else if (type === Frame.error) {
+        const { message } = JSON.parse(payload.toString('utf8')) as { message: string };
+        settle({
+          ok: false,
+          reason: `The runner refused the request: ${message}`,
+          ...(message === 'the runner does not do that' ? { unsupported: true as const } : {}),
+        });
+      }
+    });
+    socket.on('data', (chunk: Buffer) => {
+      try {
+        reader.push(chunk);
+      } catch (error) {
+        settle({ ok: false, reason: `The runner's answer could not be read: ${(error as Error).message}` });
+      }
+    });
+    socket.on('error', (error) =>
+      settle({ ok: false, reason: `The runner could not be reached: ${error.message}`, unreachable: true }),
+    );
+    socket.on('close', () => settle({ ok: false, reason: 'The runner closed the connection before it answered.' }));
+    socket.write(requestFrame(address, { kind: 'screenshot', variants }));
   });
 }
 

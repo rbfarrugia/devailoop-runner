@@ -254,7 +254,7 @@ services:
       # The revision of this file, which the worker reports so that the Workers page can flag a file older than
       # the one the server offers. Derived from the file's content (packages/core/src/compose-revision.ts); do not
       # edit it by hand: the test in apps/server/test/compose-environment.test.ts names the value to set. Not interpolated, so .env cannot change it.
-      DEVAILOOP_COMPOSE_REVISION: "0fa7c19153f6"
+      DEVAILOOP_COMPOSE_REVISION: "2dad63ed55c1"
       DEVAILOOP_RUNNER: ${DEVAILOOP_RUNNER:-runner:7070}
     volumes:
       # Mirrors, working copies and the Agent's session transcripts. Keep it.
@@ -271,9 +271,9 @@ services:
   # The pin is the version and the digest of the image built from the public source, so a moved tag
   # cannot change what runs here.
   runner:
-    # DIGEST PENDING: 0.5.0 is the first runner with self-update (protocol 4) and the Kubernetes backend. Tag runner-v0.5.0, then pin
-    # devailoop-runner:0.5.0@sha256:<digest of the index> here (docs/ci-cd.md, "Releasing the runner").
-    image: ghcr.io/${DEVAILOOP_IMAGE_OWNER:-rbfarrugia}/devailoop-runner:0.5.0
+    # DIGEST PENDING: 0.6.0 carries buildctl (BuildKit v0.35.1) for image builds on Kubernetes. Tag runner-v0.6.0, then pin
+    # devailoop-runner:0.6.0@sha256:<digest of the index> here (docs/ci-cd.md, "Releasing the runner").
+    image: ghcr.io/${DEVAILOOP_IMAGE_OWNER:-rbfarrugia}/devailoop-runner:0.6.0
     restart: unless-stopped
     environment:
       DEVAILOOP_DATA_VOLUME: ${DEVAILOOP_DATA_VOLUME:-}

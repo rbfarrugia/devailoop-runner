@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -23,12 +23,16 @@ import { BASE_CONTEXT_NAME, ENVIRONMENT_LABEL, INSTANCE_LABEL, OWNER_LABEL } fro
 import { isOwnedBy } from './images';
 import type { BuildImageReply, EnsureBaseImageReply, PruneImagesReply, SandboxCheckReply } from './protocol';
 import type { Manifest, RegistryClient } from './registry';
+import { SCREENSHOT_REPOSITORY, screenshotCopyTag, splitScreenshotImage } from './screenshot';
 
 /** The tag devailoop-agent-base is used by: the image the runner's last good build of it made. */
 export const CURRENT_BASE_TAG = 'current';
 
 const isCandidateTag = (tag: string) => tag.startsWith('candidate-');
 const ENVIRONMENT_REPOSITORY = /^devailoop-env-([1-9][0-9]*)$/;
+/** The label of the registry copy of the screenshot image: the digest at ghcr.io that was verified and copied. */
+export const SCREENSHOT_SOURCE_LABEL = 'devailoop.screenshot.source';
+export const SCREENSHOT_IMAGE_LABEL = 'devailoop.screenshot.image';
 
 /**
  * The `buildctl build` arguments for one build. The Dockerfile is read from `dockerfileDir` (buildctl cannot take
@@ -85,12 +89,19 @@ export interface KubernetesImagesOptions {
   memoryLimit: string;
   buildTimeLimitMs?: number;
   agentBaseDir?: string;
-  /** Runs `buildctl`; its credentials (DOCKER_CONFIG) are the runner's, never a session pod's. */
-  runBuildctl?: (args: string[]) => ChildProcess;
+  /**
+   * Runs `buildctl` with `env` as its environment; its credentials (DOCKER_CONFIG) are the runner's, never a session pod's.
+   * `env.DOCKER_CONFIG` is a private, writable copy of the runner's.
+   */
+  runBuildctl?: (args: string[], env: NodeJS.ProcessEnv) => ChildProcess;
   /** The sandbox check in a pod from this image (by registry reference). */
   checkSandbox: (image: string) => Promise<SandboxCheckReply>;
   /** The images the runner's pods run now, as their specs name them (digest or tag references). */
   imagesInUse: () => Promise<string[]>;
+  /** The screenshot image the runner is set to use (`screenshotImageOf`), so that its copy is the one pruning keeps. */
+  screenshotReference?: () => string | null;
+  /** Checks the signature of the screenshot image before it is copied: the digest it is on, or why it is not good. Not checked when absent. */
+  verifyScreenshotImage?: (image: string) => Promise<{ digest: string } | { problem: string }>;
   log?: (line: string) => void;
 }
 
@@ -111,6 +122,16 @@ export interface KubernetesImages {
   removeLeftoverCandidates(): Promise<number>;
   /** The instances other than `instance` that have images under this registry path (by their instance label). */
   otherInstances(instance: string): Promise<string[]>;
+  /**
+   * The copy of a screenshot image in the registry (by digest), made first when there is none: verified, then built into the
+   * registry by BuildKit. `onPulling` is called when a copy is needed. The copy is the runner's, so it goes on when `signal`
+   * aborts: only the wait ends.
+   */
+  screenshotImage(
+    reference: string,
+    onPulling: () => void,
+    signal: AbortSignal,
+  ): Promise<{ reference: string; pulledMs: number | null } | { problem: string }>;
 }
 
 export function createKubernetesImages(options: KubernetesImagesOptions): KubernetesImages {
@@ -118,7 +139,8 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
   const log = options.log ?? (() => {});
   const timeLimit = options.buildTimeLimitMs ?? ENVIRONMENT_BUILD_TIME_LIMIT_MS;
   const run =
-    options.runBuildctl ?? ((args: string[]) => spawn('buildctl', args, { stdio: ['ignore', 'pipe', 'pipe'] }));
+    options.runBuildctl ??
+    ((args: string[], env: NodeJS.ProcessEnv) => spawn('buildctl', args, { stdio: ['ignore', 'pipe', 'pipe'], env }));
   const repositoryOf = (name: string) => (options.path ? `${options.path}/${name}` : name);
   const referenceOf = (name: string, tagOrDigest: string) =>
     `${options.host}/${repositoryOf(name)}${tagOrDigest.startsWith('sha256:') ? '@' : ':'}${tagOrDigest}`;
@@ -133,10 +155,41 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
     return result;
   };
 
+  /**
+   * A private, writable copy of the runner's registry login for one build. The login is mounted read-only (a Secret) and
+   * buildctl writes beside it (BuildKit's `.token_seed`), so buildctl gets a directory of its own, made afresh so that a
+   * rotated Secret is used by the next build. Only `config.json` is copied. The copy is credentials: the caller removes it.
+   */
+  async function privateDockerConfig(say: (text: string) => void) {
+    const dir = await mkdtemp(join(tmpdir(), 'devailoop-docker-config-'));
+    const source = process.env.DOCKER_CONFIG;
+    let login = false;
+    if (source) {
+      try {
+        await copyFile(join(source, 'config.json'), join(dir, 'config.json'));
+        login = true;
+      } catch {
+        // No login file: the build pushes anonymously, and the log below says so.
+      }
+    }
+    log(login ? 'buildctl runs with the registry login' : 'buildctl runs without a registry login (anonymous)');
+    if (!login) say('No registry login (DOCKER_CONFIG/config.json) was found: pushing anonymously.\n');
+    return dir;
+  }
+
   /** Runs one build with `buildctl`, streaming its log; killed on the time limit or when the worker goes away. */
-  function runBuild(args: string[], { say, signal }: BuildContext) {
+  async function runBuild(args: string[], { say, signal }: BuildContext) {
+    const configDir = await privateDockerConfig(say);
+    try {
+      return await runBuildIn(args, { say, signal }, { ...process.env, DOCKER_CONFIG: configDir });
+    } finally {
+      await rm(configDir, { recursive: true, force: true });
+    }
+  }
+
+  function runBuildIn(args: string[], { say, signal }: BuildContext, env: NodeJS.ProcessEnv) {
     return new Promise<{ code: number | null; timedOut: boolean; gone: boolean; killed: boolean }>((resolve) => {
-      const child = run(args);
+      const child = run(args, env);
       let timedOut = false;
       let gone = false;
       let tail = '';
@@ -244,6 +297,39 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
     return registry.labels(repository, manifest).catch(() => ({}) as Record<string, string>);
   }
 
+  // The copies of the screenshot image under way, by tag. They belong to the runner, not to the request that began one.
+  const screenshotCopies = new Map<string, Promise<{ reference: string } | { problem: string }>>();
+  const screenshotRepository = repositoryOf(SCREENSHOT_REPOSITORY);
+
+  /** Verifies the screenshot image and has BuildKit copy it, by the signed digest, into the registry under `tag`. */
+  const copyScreenshot = (reference: string, tag: string) =>
+    exclusive(async (): Promise<{ reference: string } | { problem: string }> => {
+      const { name, pinned } = splitScreenshotImage(reference);
+      const verified = await options.verifyScreenshotImage?.(name);
+      if (verified && 'problem' in verified) return verified;
+      // The digest the signature is on, not the tag again: the tag may have moved since it was checked.
+      if (verified && pinned && verified.digest !== pinned)
+        return { problem: `${name} is pinned to ${pinned}, but the signature is on ${verified.digest}` };
+      const source = verified?.digest ?? pinned;
+      const from = source ? `${name.replace(/:[^:/]+$/, '')}@${source}` : name;
+      log(`copying ${from} into the registry as ${SCREENSHOT_REPOSITORY}:${tag}`);
+      const made = await build(
+        `FROM ${from}\n`,
+        null,
+        SCREENSHOT_REPOSITORY,
+        { [SCREENSHOT_IMAGE_LABEL]: name, ...(source ? { [SCREENSHOT_SOURCE_LABEL]: source } : {}) },
+        undefined,
+        { say: (text) => log(text.trim()), signal: new AbortController().signal },
+      );
+      if (made === null) return { problem: 'the copy of the screenshot image was cut off' };
+      if (!('manifest' in made))
+        return { problem: 'reason' in made ? made.reason : 'the screenshot image could not be copied' };
+      await registry.tag(screenshotRepository, tag, made.manifest);
+      const copy = referenceOf(SCREENSHOT_REPOSITORY, made.manifest.digest);
+      log(`${from} is ${copy} in the registry`);
+      return { reference: copy };
+    }).catch((error: Error) => ({ problem: `the screenshot image could not be copied: ${error.message}` }));
+
   async function currentBase() {
     return registry.manifest(baseRepository, CURRENT_BASE_TAG);
   }
@@ -343,6 +429,45 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
 
     baseImageId: async () => (await currentBase().catch(() => null))?.digest ?? null,
 
+    async screenshotImage(reference, onPulling, signal) {
+      const { name, pinned } = splitScreenshotImage(reference);
+      const tag = screenshotCopyTag(reference);
+      let existing: Manifest | null;
+      try {
+        existing = await registry.manifest(screenshotRepository, tag);
+      } catch (error) {
+        return { problem: `The registry could not be read: ${(error as Error).message}` };
+      }
+      if (existing) {
+        const labels = await ownLabels(screenshotRepository, existing);
+        // The runner's own copy, and the pinned one when the image is pinned: a tag another made is not to be run.
+        if (
+          isOwnedBy(labels[OWNER_LABEL] ?? '', options.owner) &&
+          // The image the copy was made from must be the one the runner is set to use now.
+          labels[SCREENSHOT_IMAGE_LABEL] === name &&
+          (!pinned || labels[SCREENSHOT_SOURCE_LABEL] === pinned)
+        )
+          return { reference: referenceOf(SCREENSHOT_REPOSITORY, existing.digest), pulledMs: null };
+      }
+      const started = Date.now();
+      onPulling();
+      let copy = screenshotCopies.get(tag);
+      if (!copy) {
+        copy = copyScreenshot(reference, tag).finally(() => void screenshotCopies.delete(tag));
+        screenshotCopies.set(tag, copy);
+      }
+      const shared = copy;
+      const done = await new Promise<{ reference: string } | { problem: string } | 'stopped'>((resolve) => {
+        const stop = () => resolve('stopped');
+        if (signal.aborted) return stop();
+        signal.addEventListener('abort', stop, { once: true });
+        void shared.then(resolve).finally(() => signal.removeEventListener('abort', stop));
+      });
+      if (done === 'stopped')
+        return { problem: 'The wait for the screenshot tool was given up; its image is still being copied.' };
+      return 'problem' in done ? done : { reference: done.reference, pulledMs: Date.now() - started };
+    },
+
     async otherInstances(instance) {
       const found = new Set<string>();
       const prefix = repositoryOf('');
@@ -372,8 +497,10 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
       const repositories = (listed ?? []).filter((repository) => {
         if (!repository.startsWith(prefix)) return false;
         const name = repository.slice(prefix.length);
-        return name === AGENT_BASE_IMAGE || ENVIRONMENT_REPOSITORY.test(name);
+        return name === AGENT_BASE_IMAGE || name === SCREENSHOT_REPOSITORY || ENVIRONMENT_REPOSITORY.test(name);
       });
+      const screenshotReference = options.screenshotReference?.();
+      const screenshotKept = screenshotReference ? screenshotCopyTag(screenshotReference) : null;
       if (listed === null) log('the registry does not list its repositories, so no Environment image is pruned');
       const inUse = (await options.imagesInUse()).join('\n');
       const removed: string[] = [];
@@ -390,7 +517,13 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
             own: isOwnedBy((await ownLabels(repository, manifest))[OWNER_LABEL] ?? '', options.owner),
           };
           entry.tags.push(tag);
-          if (name === AGENT_BASE_IMAGE ? tag === CURRENT_BASE_TAG : kept.has(`${name}:${tag}`)) entry.keep = true;
+          const keep =
+            name === AGENT_BASE_IMAGE
+              ? tag === CURRENT_BASE_TAG
+              : name === SCREENSHOT_REPOSITORY
+                ? tag === screenshotKept
+                : kept.has(`${name}:${tag}`);
+          if (keep) entry.keep = true;
           byDigest.set(manifest.digest, entry);
         }
         for (const [digest, entry] of byDigest) {
@@ -418,7 +551,7 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
       for (const repository of (await registry.repositories()) ?? []) {
         if (!repository.startsWith(prefix)) continue;
         const name = repository.slice(prefix.length);
-        if (name !== AGENT_BASE_IMAGE && !ENVIRONMENT_REPOSITORY.test(name)) continue;
+        if (name !== AGENT_BASE_IMAGE && name !== SCREENSHOT_REPOSITORY && !ENVIRONMENT_REPOSITORY.test(name)) continue;
         const tags = await registry.tags(repository);
         const digests = new Map<string, string[]>();
         for (const tag of tags) {

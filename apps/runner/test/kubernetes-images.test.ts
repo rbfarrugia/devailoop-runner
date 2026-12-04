@@ -1,8 +1,9 @@
 import { EventEmitter } from 'node:events';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChildProcess } from 'node:child_process';
 import { agentBaseDockerfile, agentBaseRecipe } from '../src/agent-base';
 import { buildctlArgs, createKubernetesImages, type KubernetesImagesOptions } from '../src/kubernetes-images';
@@ -67,8 +68,16 @@ function fakeBuildctl(
   outcome: { code: number; text?: string } = { code: 0 },
 ) {
   const calls: string[][] = [];
-  const run = (args: string[]) => {
+  /** The DOCKER_CONFIG directory each build was given, and the config.json in it as buildctl would have read it. */
+  const configs: { dir: string | undefined; json: string | null; writable: boolean }[] = [];
+  const run = (args: string[], env: NodeJS.ProcessEnv = {}) => {
     calls.push(args);
+    const file = join(env.DOCKER_CONFIG ?? '/nonexistent', 'config.json');
+    configs.push({
+      dir: env.DOCKER_CONFIG,
+      json: existsSync(file) ? readFileSync(file, 'utf8') : null,
+      writable: env.DOCKER_CONFIG !== undefined && existsSync(env.DOCKER_CONFIG),
+    });
     const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill(): void };
     child.stdout = new EventEmitter();
     child.stderr = new EventEmitter();
@@ -96,7 +105,7 @@ function fakeBuildctl(
     });
     return child as unknown as ChildProcess;
   };
-  return { run, calls };
+  return { run, calls, configs };
 }
 
 describe('buildctl arguments', () => {
@@ -119,6 +128,84 @@ describe('buildctl arguments', () => {
   it('offers no build argument, secret, SSH agent or privilege', () => {
     const text = args.join(' ');
     expect(text).not.toMatch(/build-arg|--secret|--ssh|allow|entitlement/);
+  });
+});
+
+describe('the registry login of buildctl', () => {
+  let agentBaseDir: string;
+  let mounted: string;
+  const original = process.env.DOCKER_CONFIG;
+  beforeEach(async () => {
+    agentBaseDir = (await mkdtemp(join(tmpdir(), 'k8s-base-'))) + '/';
+    await writeFile(join(agentBaseDir, 'devailoop-display'), '#!/bin/sh\n');
+    mounted = await mkdtemp(join(tmpdir(), 'k8s-docker-config-'));
+  });
+  afterEach(async () => {
+    if (original === undefined) delete process.env.DOCKER_CONFIG;
+    else process.env.DOCKER_CONFIG = original;
+    await rm(agentBaseDir, { recursive: true, force: true });
+    await rm(mounted, { recursive: true, force: true });
+  });
+
+  const build = async (outcome?: { code: number }) => {
+    const reg = fakeRegistry();
+    const buildctl = fakeBuildctl(reg, outcome);
+    const logs: string[] = [];
+    const images = createKubernetesImages({
+      registry: reg.client,
+      host: 'reg:5000',
+      path: 'dl/inst',
+      buildkitAddress: 'tcp://buildkitd:1234',
+      owner: 'owner-1',
+      memoryLimit: '8g',
+      agentBaseDir,
+      runBuildctl: buildctl.run,
+      checkSandbox: async () => ({ available: true }),
+      imagesInUse: async () => [],
+      log: (line) => logs.push(line),
+    });
+    const said: string[] = [];
+    await images.ensureAgentBase(sdk, { say: (text) => void said.push(text), signal: new AbortController().signal });
+    return { buildctl, logs, said };
+  };
+
+  it('gives buildctl a private copy of the mounted login, not the mount, and removes it afterwards', async () => {
+    await writeFile(join(mounted, 'config.json'), '{"auths":{"reg:5000":{"auth":"dTpw"}}}');
+    process.env.DOCKER_CONFIG = mounted;
+    const t = await build();
+    const [config] = t.buildctl.configs;
+    expect(config!.dir).not.toBe(mounted);
+    expect(config!.json).toBe('{"auths":{"reg:5000":{"auth":"dTpw"}}}');
+    expect(process.env.DOCKER_CONFIG).toBe(mounted);
+    expect(existsSync(config!.dir!)).toBe(false);
+    expect(t.logs.join('\n')).toContain('with the registry login');
+  });
+
+  it('uses the login as it is at each build, so a rotated Secret is picked up', async () => {
+    process.env.DOCKER_CONFIG = mounted;
+    await writeFile(join(mounted, 'config.json'), '{"v":1}');
+    const first = await build();
+    await writeFile(join(mounted, 'config.json'), '{"v":2}');
+    const second = await build();
+    expect(first.buildctl.configs[0]!.json).toBe('{"v":1}');
+    expect(second.buildctl.configs[0]!.json).toBe('{"v":2}');
+  });
+
+  it('builds anonymously, and says so, when there is no login file', async () => {
+    process.env.DOCKER_CONFIG = mounted;
+    const t = await build();
+    expect(t.buildctl.configs[0]!.json).toBeNull();
+    expect(t.buildctl.configs[0]!.writable).toBe(true);
+    expect(t.said.join('')).toContain('pushing anonymously');
+    delete process.env.DOCKER_CONFIG;
+    expect((await build()).buildctl.configs[0]!.json).toBeNull();
+  });
+
+  it('removes the copy when the build fails', async () => {
+    await writeFile(join(mounted, 'config.json'), '{}');
+    process.env.DOCKER_CONFIG = mounted;
+    const t = await build({ code: 1 });
+    expect(existsSync(t.buildctl.configs[0]!.dir!)).toBe(false);
   });
 });
 
@@ -203,6 +290,113 @@ describe('images in a registry', () => {
     expect(await t.images.environmentImageProblem('devailoop-env-3:ffffffffffff', 3, 'P')).toMatch(
       /not in the registry/,
     );
+  });
+
+  describe('the screenshot image', () => {
+    const upstream = 'ghcr.io/acme/devailoop-screenshot:1.2.3';
+    const signed = `sha256:${'a'.repeat(64)}`;
+    const verified = () => ({ verifyScreenshotImage: async () => ({ digest: signed }) });
+    const never = new AbortController().signal;
+
+    it('copies it into the registry once, verified, by the digest the signature is on', async () => {
+      const t = setup(undefined, undefined, verified());
+      const pulling = [] as number[];
+      const first = await t.images.screenshotImage(upstream, () => pulling.push(1), never);
+      expect(first).toMatchObject({
+        reference: expect.stringMatching(/^reg:5000\/dl\/inst\/devailoop-screenshot@sha256:/),
+      });
+      expect(pulling).toHaveLength(1);
+      const args = t.buildctl.calls.at(-1)!;
+      expect(args).toContain(`label:devailoop.screenshot.source=${signed}`);
+      expect(args).toContain('label:devailoop.owner=owner-1');
+      expect(args.at(-1)).toMatch(/name=reg:5000\/dl\/inst\/devailoop-screenshot:candidate-/);
+      expect(t.logs.join('\n')).toContain(`copying ghcr.io/acme/devailoop-screenshot@${signed}`);
+      expect(await t.reg.client.manifest('dl/inst/devailoop-screenshot', '1.2.3')).not.toBeNull();
+      const again = await t.images.screenshotImage(upstream, () => pulling.push(1), never);
+      expect(again).toMatchObject({ reference: (first as { reference: string }).reference, pulledMs: null });
+      expect(pulling).toHaveLength(1);
+      expect(t.buildctl.calls).toHaveLength(1);
+    });
+
+    it('copies it again when the image the runner is set to use is from another owner at the same version', async () => {
+      const t = setup(undefined, undefined, verified());
+      await t.images.screenshotImage(upstream, () => {}, never);
+      const other = 'ghcr.io/other/devailoop-screenshot:1.2.3';
+      await t.images.screenshotImage(other, () => {}, never);
+      expect(t.buildctl.calls).toHaveLength(2);
+      expect(t.buildctl.calls.at(-1)).toContain(`label:devailoop.screenshot.image=${other}`);
+      await t.images.screenshotImage(other, () => {}, never);
+      expect(t.buildctl.calls).toHaveLength(2);
+    });
+
+    it('says why when the signature is not good, and tries again the next time', async () => {
+      let good = false;
+      const t = setup(undefined, undefined, {
+        verifyScreenshotImage: async () => (good ? { digest: signed } : { problem: 'no good' }),
+      });
+      expect(await t.images.screenshotImage(upstream, () => {}, never)).toEqual({ problem: 'no good' });
+      expect(t.buildctl.calls).toHaveLength(0);
+      good = true;
+      expect(await t.images.screenshotImage(upstream, () => {}, never)).toMatchObject({ pulledMs: expect.any(Number) });
+    });
+
+    it('copies a pinned image again when the copy is of another digest, and refuses a mismatch', async () => {
+      const t = setup(undefined, undefined, verified());
+      await t.images.screenshotImage(upstream, () => {}, never);
+      const other = `sha256:${'b'.repeat(64)}`;
+      expect(await t.images.screenshotImage(`${upstream}@${other}`, () => {}, never)).toEqual({
+        problem: `${upstream} is pinned to ${other}, but the signature is on ${signed}`,
+      });
+      const pinned = `${upstream}@${signed}`;
+      await t.images.screenshotImage(pinned, () => {}, never);
+      expect(t.buildctl.calls).toHaveLength(2);
+      expect(await t.reg.client.tags('dl/inst/devailoop-screenshot')).toContain(`pinned-${'a'.repeat(12)}`);
+      await t.images.screenshotImage(pinned, () => {}, never);
+      expect(t.buildctl.calls).toHaveLength(2);
+    });
+
+    it('does not run a tag another runner made', async () => {
+      const t = setup(undefined, undefined, verified());
+      t.reg.put('dl/inst/devailoop-screenshot', '1.2.3', { 'devailoop.owner': 'someone-else' });
+      await t.images.screenshotImage(upstream, () => {}, never);
+      expect(t.buildctl.calls).toHaveLength(1);
+    });
+
+    it('goes on with the copy when the wait is given up, and the next request finds it', async () => {
+      const t = setup(undefined, undefined, verified());
+      const controller = new AbortController();
+      const waiting = t.images.screenshotImage(upstream, () => {}, controller.signal);
+      controller.abort();
+      expect(await waiting).toMatchObject({ problem: expect.stringContaining('given up') });
+      await vi.waitFor(async () =>
+        expect(await t.reg.client.manifest('dl/inst/devailoop-screenshot', '1.2.3')).not.toBeNull(),
+      );
+      expect(await t.images.screenshotImage(upstream, () => {}, never)).toMatchObject({ pulledMs: null });
+      expect(t.buildctl.calls).toHaveLength(1);
+    });
+
+    it('is shared by requests that arrive during the copy', async () => {
+      const t = setup(undefined, undefined, verified());
+      const [a, b] = await Promise.all([
+        t.images.screenshotImage(upstream, () => {}, never),
+        t.images.screenshotImage(upstream, () => {}, never),
+      ]);
+      expect(a).toMatchObject({ reference: (b as { reference: string }).reference });
+      expect(t.buildctl.calls).toHaveLength(1);
+    });
+
+    it('keeps the copy it is set to use when pruning, and removes its own older ones', async () => {
+      const t = setup(undefined, undefined, { ...verified(), screenshotReference: () => upstream });
+      await t.images.screenshotImage(upstream, () => {}, never);
+      await t.images.screenshotImage('ghcr.io/acme/devailoop-screenshot:1.2.2', () => {}, never);
+      t.reg.put('dl/inst/devailoop-screenshot', 'candidate-x', { 'devailoop.owner': 'owner-1' });
+      expect(await t.images.pruneEnvironmentImages({})).toMatchObject({
+        removed: expect.arrayContaining(['devailoop-screenshot:1.2.2']),
+      });
+      const left = await t.reg.client.tags('dl/inst/devailoop-screenshot');
+      expect(left).toEqual(expect.arrayContaining(['1.2.3', 'candidate-x']));
+      expect(left).not.toContain('1.2.2');
+    });
   });
 
   it('labels what it builds with the bound instance and finds the images of another one', async () => {
